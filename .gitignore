@@ -5,4 +5,4 @@ __pycache__/
 *.pyc
 assets/wallpaper-*.jpg
 assets/mosaic.rgb
-assets/*.png
+assets/preview*.png
