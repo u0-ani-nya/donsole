@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "donsole shared terminal",
+    "description": "One terminal shared by the human and the agent: the agent runs commands in the pty you are watching, reads the screen and the output stream, and types into foreground programs such as ssh or vim.",
+    "detail": "docs/DETAIL.md"
+  }
+}

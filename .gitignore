@@ -1,0 +1,8 @@
+build/
+.donsole/
+*.sock
+__pycache__/
+*.pyc
+assets/wallpaper-*.jpg
+assets/mosaic.rgb
+assets/*.png

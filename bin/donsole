@@ -1,0 +1,1543 @@
+#!/usr/bin/env bash
+# donsole — deepseek-harness-console
+#
+# 一个共享的项目控制台：一个 DSH agent（非交互，走命令）和一个人类终端
+# （交互 TUI）读写同一份状态目录。
+#
+# 状态目录（默认 <项目>/.donsole，可用 $DONSOLE_DIR 或 --dir 覆盖）：
+#   project.json    项目名 / 标题 / 阶段 / 进度
+#   tasks.json      任务列表
+#   events.jsonl    共享控制台日志 + 双向消息 + 提问/回答（append-only）
+#   asks/*.json     待回答的问题
+#   cursors/agent   agent 已读事件的字节偏移
+#   lock            flock 互斥
+
+set -uo pipefail
+
+VERSION="0.2.0"
+
+# --------------------------------------------------------------------------
+# 基础工具
+# --------------------------------------------------------------------------
+
+die() { printf 'donsole: %s\n' "$*" >&2; exit 1; }
+
+setup_colors() {
+  local force="${1:-}"
+  if [[ -n $force ]] || { [[ -t 1 ]] && [[ -z ${NO_COLOR:-} ]]; } || [[ ${DONSOLE_COLOR:-} == 1 ]]; then
+    C_RST=$'\033[0m' C_B=$'\033[1m' C_DIM=$'\033[2m'
+    C_RED=$'\033[31m' C_GRN=$'\033[32m' C_YEL=$'\033[33m'
+    C_BLU=$'\033[34m' C_MAG=$'\033[35m' C_CYN=$'\033[36m'
+  else
+    C_RST='' C_B='' C_DIM='' C_RED='' C_GRN='' C_YEL='' C_BLU='' C_MAG='' C_CYN=''
+  fi
+}
+
+# 估算显示宽度：CJK 等全角字符按 2 列算，已知的窄符号按 1 列算。
+# 估算只会偏大不会偏小，因此截断后不会折行。
+NARROW_SET='✓─█░▒▓▶◀✗·←→↑↓…●○■□'
+dwidth() {
+  local s="$1" ascii narrow n_non n_narrow
+  ascii="${s//[^[:ascii:]]/}"
+  n_non=$(( ${#s} - ${#ascii} ))
+  narrow="${s//[$NARROW_SET]/}"
+  n_narrow=$(( ${#s} - ${#narrow} ))
+  DW=$(( ${#ascii} + n_narrow + 2 * (n_non - n_narrow) ))
+}
+
+# 按显示宽度截断到 $2 列，结果放在 REPLY
+dtrunc() {
+  local s="$1" maxw="$2"
+  if (( maxw < 1 )); then REPLY=''; return; fi
+  dwidth "$s"
+  local est=$DW
+  if (( est <= maxw )); then REPLY="$s"; return; fi
+  local n=${#s}
+  local keep=$(( maxw * n / est + 1 ))
+  (( keep < 1 )) && keep=1
+  (( keep > n )) && keep=$n
+  s=${s:0:keep}
+  while (( ${#s} > 0 )); do
+    dwidth "$s"
+    (( DW <= maxw )) && break
+    s=${s:0:${#s}-1}
+  done
+  REPLY="$s"
+}
+
+san() {
+  local t="$1"
+  t=${t//$'\r'/}
+  t=${t%%$'\n'*}
+  t=${t//$'\t'/ }
+  printf '%s' "$t"
+}
+
+now_epoch() { date +%s; }
+
+# 跨平台小工具（macOS / busybox 下也尽量能用）
+short_hash() {
+  local h=""
+  h=$(printf '%s' "$1" | cksum 2>/dev/null | awk '{print $1}')
+  [[ -n $h ]] || h=$(printf '%s' "$1" | md5sum 2>/dev/null | cut -c1-8)
+  printf '%s' "${h:0:8}"
+}
+
+file_size() {
+  stat -c %s "$1" 2>/dev/null || stat -f %z "$1" 2>/dev/null || wc -c < "$1" 2>/dev/null
+}
+
+self_dir() {
+  local s="${BASH_SOURCE[0]}" d
+  d=$(cd "$(dirname "$s")" 2>/dev/null && pwd) || d="."
+  while [[ -L $s ]]; do
+    s=$(readlink "$s" 2>/dev/null) || break
+    [[ $s == /* ]] || s="$d/$s"
+    d=$(cd "$(dirname "$s")" 2>/dev/null && pwd) || break
+  done
+  printf '%s' "$d"
+}
+
+# --------------------------------------------------------------------------
+# 状态目录解析
+# --------------------------------------------------------------------------
+
+OPT_DIR=""
+OPT_WHO=""
+
+resolve_dir() {
+  if [[ -n $OPT_DIR ]]; then printf '%s' "$OPT_DIR"; return; fi
+  if [[ -n ${DONSOLE_DIR:-} ]]; then printf '%s' "$DONSOLE_DIR"; return; fi
+  local d="$PWD" up
+  while :; do
+    [[ -d $d/.donsole ]] && { printf '%s' "$d/.donsole"; return; }
+    [[ $d == / || $d == "$HOME" ]] && break
+    up=$(dirname "$d")
+    [[ $up == "$d" ]] && break
+    d="$up"
+  done
+  printf '%s' "$PWD/.donsole"
+}
+
+D=""
+WHO=""
+init_env() {
+  D=$(resolve_dir)
+  if [[ -n $OPT_WHO ]]; then WHO=$OPT_WHO
+  elif [[ -n ${DONSOLE_WHO:-} ]]; then WHO=$DONSOLE_WHO
+  elif [[ -t 0 ]]; then WHO=user
+  else WHO=agent
+  fi
+}
+
+default_name() {
+  local p; p=$(dirname "$D")
+  basename "$p"
+}
+
+ensure_init() {
+  [[ -d $D ]] || mkdir -p "$D/asks" "$D/cursors" 2>/dev/null || die "无法创建状态目录: $D"
+  [[ -d $D/asks ]] || mkdir -p "$D/asks"
+  [[ -d $D/cursors ]] || mkdir -p "$D/cursors"
+  if [[ ! -f $D/project.json ]]; then
+    local ts name; ts=$(now_epoch); name=$(default_name)
+    jq -n --argjson ts "$ts" --arg name "$name" \
+      '{name:$name, title:"", phase:"", progress:0, created:$ts, updated:$ts, next_ask:0}' \
+      > "$D/project.json" 2>/dev/null || die "无法写入 $D/project.json"
+  fi
+  [[ -f $D/tasks.json ]] || printf '{"next":1,"items":[]}\n' > "$D/tasks.json"
+  [[ -f $D/events.jsonl ]] || : > "$D/events.jsonl"
+}
+
+# 互斥执行（同进程内不要嵌套调用）
+with_lock() {
+  local rc
+  if command -v flock >/dev/null 2>&1; then
+    exec 8>>"$D/lock" || return 1
+    flock -x 8 || return 1
+    "$@"; rc=$?
+    flock -u 8
+    exec 8>&-
+    return $rc
+  fi
+  # 没有 flock（比如 macOS）：用 mkdir 自旋锁，带陈锁检测
+  local ld="$D/lock.d" n=0 p
+  while ! mkdir "$ld" 2>/dev/null; do
+    p=$(cat "$ld/pid" 2>/dev/null)
+    if [[ -n $p ]] && ! kill -0 "$p" 2>/dev/null; then rm -rf "$ld"; continue; fi
+    sleep 0.05
+    n=$((n + 1))
+    (( n > 400 )) && return 1
+  done
+  printf '%s' "$$" > "$ld/pid"
+  "$@"; rc=$?
+  rm -rf "$ld"
+  return $rc
+}
+
+# --------------------------------------------------------------------------
+# 读写
+# --------------------------------------------------------------------------
+
+# 用法: _update_proj '<filter>' [jq 选项...]
+_update_proj() {
+  local filter="$1"; shift
+  local tmp="$D/.tmp.proj.$$"
+  if jq "$@" "$filter" "$D/project.json" > "$tmp" 2>/dev/null; then
+    mv -f "$tmp" "$D/project.json"
+  else
+    rm -f "$tmp"; return 1
+  fi
+}
+
+# 用法: _update_tasks '<filter>' [jq 选项...]
+_update_tasks() {
+  local filter="$1"; shift
+  local tmp="$D/.tmp.tasks.$$"
+  if jq "$@" "$filter" "$D/tasks.json" > "$tmp" 2>/dev/null; then
+    mv -f "$tmp" "$D/tasks.json"
+  else
+    rm -f "$tmp"; return 1
+  fi
+}
+
+_ev() {
+  local kind="$1" level="$2" text="$3"
+  local ts; ts=$(now_epoch)
+  jq -cn --argjson ts "$ts" --arg kind "$kind" --arg level "$level" \
+    --arg text "$text" --arg who "$WHO" \
+    '{ts:$ts, kind:$kind, level:$level, who:$who, text:$text} + (if $kind=="msg" then {from:$who, to:(if $who=="user" then "agent" else "user" end)} else {} end)' \
+    >> "$D/events.jsonl"
+}
+
+_ev_ask() {
+  local id="$1" text="$2"; shift 2
+  local ts; ts=$(now_epoch)
+  local opts_json; opts_json=$(jq -cn '$ARGS.positional' --args "$@")
+  jq -cn --argjson ts "$ts" --arg id "$id" --arg text "$text" \
+    --arg who "$WHO" --argjson opts "$opts_json" \
+    '{ts:$ts, kind:"ask", level:"ask", id:$id, text:$text, options:$opts, who:$who}' \
+    >> "$D/events.jsonl"
+}
+
+_ev_ans() {
+  local id="$1" text="$2"
+  local ts; ts=$(now_epoch)
+  jq -cn --argjson ts "$ts" --arg id "$id" --arg text "$text" --arg who "$WHO" \
+    '{ts:$ts, kind:"answer", level:"ok", id:$id, text:$text, who:$who}' \
+    >> "$D/events.jsonl"
+}
+
+_task_add() {
+  local title="$1" note="$2"
+  local ts id; ts=$(now_epoch)
+  id=$(jq -r '(.next // 1)' "$D/tasks.json")
+  _update_tasks '.next = ($id + 1) | .items += [{id:$id, title:$title, status:"todo", note:$note, created:$ts, updated:$ts}]' \
+    --arg title "$title" --arg note "$note" --argjson ts "$ts" --argjson id "$id"
+  ADDED_ID=$id
+}
+
+_task_set() {
+  local id="$1" st="$2" note="${3:-}"
+  jq -e --argjson id "$id" 'any(.items[]; .id == $id)' "$D/tasks.json" >/dev/null 2>&1 \
+    || die "没有任务 #$id"
+  local ts; ts=$(now_epoch)
+  _update_tasks '
+    .items |= map(
+      if .id == $id then
+        .status = $st | .updated = $ts
+        | (if $st == "active" then .started = $ts else . end)
+        | (if $st == "done" or $st == "failed" then .finished = $ts else . end)
+        | (if $note != "" then .note = $note else . end)
+      else . end)' \
+    --argjson id "$id" --arg st "$st" --arg note "$note" --argjson ts "$ts"
+}
+
+_ask_new_id() {
+  local n; n=$(jq -r '((.next_ask // 0) + 1)' "$D/project.json")
+  _update_proj '.next_ask = $n' --argjson n "$n" || return 1
+  printf 'Q%s' "$n"
+}
+
+# --------------------------------------------------------------------------
+# 事件格式化（渲染与 status 共用）
+# --------------------------------------------------------------------------
+
+EV_JQ='
+fromjson?
+| select(.kind != null)
+| select(($only // "") == "" or ((.level // "") == $only))
+| ((.ts + $tz) | strftime("%H:%M:%S")) as $t
+| if .kind == "log" then
+    ["log", $t, ((.level // "info") | ascii_upcase), (.text // "")]
+  elif .kind == "msg" then
+    ["msg", $t, (if (.from // "user") == "user" then "HUMAN" else "AGENT" end), (.text // "")]
+  elif .kind == "ask" then
+    ["ask", $t, "ASK",
+     ("[" + (.id // "?") + "] " + (.text // "")
+      + (if (((.options // []) | length) > 0)
+         then "  [" + ((.options // []) | to_entries | map((((.key + 1) | tostring) + ")" + .value)) | join(" ")) + "]"
+         else "" end))]
+  elif .kind == "answer" then
+    ["answer", $t, "ANS", ("[" + (.id // "?") + "] " + (.text // ""))]
+  elif .kind == "expired" then
+    ["expired", $t, "EXP", ("[" + (.id // "?") + "] 提问超时未回答")]
+  else
+    ["sys", $t, "SYS", (.text // "")]
+  end
+| map(tostring) | join("\u001f")
+'
+
+TZ_OFF=0
+compute_tz() {
+  local z sign=1
+  z=$(date +%z)
+  [[ ${z:0:1} == - ]] && sign=-1
+  TZ_OFF=$(( sign * (10#${z:1:2} * 3600 + 10#${z:3:2} * 60) ))
+}
+
+# --------------------------------------------------------------------------
+# 命令
+# --------------------------------------------------------------------------
+
+cmd_init() { ensure_init; printf '  %s\n' "$D"; }
+cmd_path() { printf '%s\n' "$D"; }
+
+cmd_status() {
+  local as_json=""
+  [[ "${1:-}" == "--json" ]] && as_json=1
+  ensure_init
+
+  local name="" title="" phase="" prog=0
+  IFS=$'\x1f' read -r name title phase prog < <(jq -r '[.name // "?", .title // "", .phase // "", ((.progress // 0) | tostring)] | map(tostring) | join("\u001f")' "$D/project.json")
+  [[ -n $name ]] || name="?"
+
+  local total=0 done_n=0 active=""
+  IFS=$'\x1f' read -r total done_n active < <(jq -r '
+    [(.items | length),
+     ([.items[] | select(.status == "done")] | length),
+     ([.items[] | select(.status == "active") | .id] | first // "")] | map(tostring) | join("\u001f")' "$D/tasks.json")
+  [[ $total =~ ^[0-9]+$ ]] || total=0
+  [[ $done_n =~ ^[0-9]+$ ]] || done_n=0
+
+  local unread pending last last_t="" last_tag="" last_body=""
+  unread=$(inbox_count)
+  pending=$(pending_count)
+  last=$(tail -n 40 "$D/events.jsonl" | jq -Rr --argjson tz "$TZ_OFF" --arg only "" "$EV_JQ" 2>/dev/null | tail -n 1)
+  if [[ -n $last ]]; then
+    IFS=$'\x1f' read -r _ last_t last_tag last_body <<< "$last"
+    last=$(printf '%s  %-5s %s' "$last_t" "$last_tag" "$last_body")
+  fi
+
+  if [[ -n $as_json ]]; then
+    jq -s --argjson unread "${unread:-0}" --argjson pending "${pending:-0}" \
+      '{project: .[0], tasks: .[1], unread: $unread, pending: $pending}' \
+      "$D/project.json" "$D/tasks.json"
+    return
+  fi
+
+  local out="" line=""
+  printf -v line '  %s%s%s · %s%s%s · %s%d%%%s\n' \
+    "$C_B" "$name" "$C_RST" "$C_DIM" "${phase:-${title:-未命名}}" "$C_RST" "$C_B" "$prog" "$C_RST"
+  out+="$line"
+  printf -v line '  任务  %d/%d 完成' "$done_n" "$total"
+  out+="$line"
+  if [[ -n $active ]]; then printf -v line ' · 进行中 #%s' "$active"; out+="$line"; fi
+  printf -v line ' · 待办 %d\n' $(( total - done_n ))
+  out+="$line"
+  printf -v line '  消息  未读 %s' "${unread:-0}"
+  out+="$line"
+  if (( ${pending:-0} > 0 )); then printf -v line ' · 待回答 %s' "$pending"; out+="$line"; fi
+  out+=$'\n'
+  if [[ -n $last ]]; then printf -v line '  最近  %s\n' "$last"; out+="$line"; fi
+  printf -v line '  %s目录 %s%s\n' "$C_DIM" "$D" "$C_RST"
+  out+="$line"
+  printf '%s' "$out" 2>/dev/null
+}
+
+cmd_prog() {
+  local pct="" msg="" phase=""
+  while (( $# )); do
+    case "$1" in
+      --msg|-m) msg="${2:-}"; shift 2 ;;
+      --phase|-p) phase="${2:-}"; shift 2 ;;
+      -*) die "未知参数: $1" ;;
+      *) pct="$1"; shift ;;
+    esac
+  done
+  ensure_init
+  if [[ -z $pct ]]; then
+    jq -r '(.progress // 0) | tostring' "$D/project.json"
+    return
+  fi
+  pct=${pct%\%}
+  [[ $pct =~ ^[0-9]+$ ]] || die "进度需要是 0-100 的数字: $pct"
+  (( pct > 100 )) && pct=100
+  local ts; ts=$(now_epoch)
+  with_lock _update_proj \
+    '.progress = $p
+     | (if $title != "" then .title = $title else . end)
+     | (if $phase != "" then .phase = $phase else . end)
+     | .updated = $ts | .by = $who' \
+    --argjson p "$pct" --arg title "$(san "$msg")" --arg phase "$(san "$phase")" \
+    --argjson ts "$ts" --arg who "$WHO"
+}
+
+cmd_phase() {
+  local text; text=$(san "$*")
+  [[ -n $text ]] || die "阶段名不能为空"
+  ensure_init
+  local ts; ts=$(now_epoch)
+  with_lock _update_proj '.phase = $phase | .updated = $ts' --arg phase "$text" --argjson ts "$ts"
+  _ev log step "▶ 阶段: $text"
+}
+
+cmd_title() {
+  local text; text=$(san "$*")
+  ensure_init
+  local ts; ts=$(now_epoch)
+  with_lock _update_proj '.title = $title | .updated = $ts' --arg title "$text" --argjson ts "$ts"
+}
+
+cmd_task() {
+  local sub="${1:-list}"; shift || true
+  ensure_init
+  case "$sub" in
+    add|new)
+      local title="" note=""
+      while (( $# )); do
+        case "$1" in
+          --note|-n) note="${2:-}"; shift 2 ;;
+          -*) die "未知参数: $1" ;;
+          *) title+="${title:+ }$1"; shift ;;
+        esac
+      done
+      [[ -n $title ]] || die "任务标题不能为空"
+      with_lock _task_add "$(san "$title")" "$(san "$note")"
+      printf '#%s\n' "$ADDED_ID"
+      ;;
+    start|begin|do)
+      [[ -n ${1:-} ]] || die "用法: donsole task start <id>"
+      with_lock _task_set "$1" active "${2:-}"
+      ;;
+    done|finish|ok)
+      [[ -n ${1:-} ]] || die "用法: donsole task done <id> [备注]"
+      with_lock _task_set "$1" done "${2:-}"
+      ;;
+    fail|error)
+      [[ -n ${1:-} ]] || die "用法: donsole task fail <id> [原因]"
+      with_lock _task_set "$1" failed "${2:-}"
+      ;;
+    todo|reset)
+      [[ -n ${1:-} ]] || die "用法: donsole task todo <id>"
+      with_lock _task_set "$1" todo "${2:-}"
+      ;;
+    note)
+      [[ -n ${1:-} ]] || die "用法: donsole task note <id> <备注>"
+      local id="$1"; shift
+      with_lock _task_set "$id" "$(jq -r --argjson id "$id" '.items[] | select(.id==$id) | .status' "$D/tasks.json")" "$(san "$*")"
+      ;;
+    rm|del)
+      [[ -n ${1:-} ]] || die "用法: donsole task rm <id>"
+      with_lock _update_tasks '.items |= map(select(.id != $id))' --argjson id "$1"
+      ;;
+    list|ls|"")
+      if [[ "${1:-}" == "--json" ]]; then jq '.' "$D/tasks.json"; return; fi
+      local total; total=$(jq -r '.items | length' "$D/tasks.json")
+      if (( total == 0 )); then printf '  （还没有任务）\n'; return; fi
+      jq -r '.items | sort_by(.id)[] | [ (.id | tostring), .status, .title, (.note // "") ] | map(tostring) | join("\u001f")' "$D/tasks.json" |
+      while IFS=$'\x1f' read -r id st title note; do
+        local icon color
+        case "$st" in
+          done) icon='✓'; color=$C_GRN ;;
+          active) icon='▶'; color=$C_YEL ;;
+          failed) icon='✗'; color=$C_RED ;;
+          *) icon='·'; color=$C_DIM ;;
+        esac
+        printf '  %s%s%s %-3s %s' "$color" "$icon" "$C_RST" "#$id" "$title" 2>/dev/null
+        [[ -n $note ]] && printf ' %s(%s)%s' "$C_DIM" "$note" "$C_RST"
+        printf '\n'
+      done
+      ;;
+    *) die "未知子命令: task $sub" ;;
+  esac
+}
+
+cmd_log() {
+  local level=info text=""
+  while (( $# )); do
+    case "$1" in
+      --level|-l) level="${2:-info}"; shift 2 ;;
+      --warn) level=warn; shift ;;
+      --err|--error) level=error; shift ;;
+      --ok) level=ok; shift ;;
+      --step) level=step; shift ;;
+      --out) level=out; shift ;;
+      -*) die "未知参数: $1" ;;
+      *) text+="${text:+ }$1"; shift ;;
+    esac
+  done
+  [[ -n $text ]] || die "日志内容不能为空"
+  ensure_init
+  local line wrote=0
+  while IFS= read -r line; do
+    [[ -z ${line// /} ]] && continue
+    _ev log "$level" "$(san "$line")"
+    wrote=1
+  done <<< "$text"
+  (( wrote == 1 )) || die "日志内容不能为空"
+}
+
+cmd_say() {
+  local text; text=$(san "$*")
+  [[ -n $text ]] || die "消息不能为空"
+  ensure_init
+  _ev msg info "$text"
+}
+
+cmd_tell() {
+  local text; text=$(san "$*")
+  [[ -n $text ]] || die "消息不能为空"
+  ensure_init
+  _ev msg info "$text"
+}
+
+pending_count() {
+  local n=0 f
+  shopt -s nullglob
+  for f in "$D"/asks/*.json; do
+    [[ $(jq -r '.status // ""' "$f" 2>/dev/null) == pending ]] && n=$((n + 1))
+  done
+  shopt -u nullglob
+  printf '%s' "$n"
+}
+
+first_pending() {
+  local f
+  shopt -s nullglob
+  for f in "$D"/asks/*.json; do
+    if [[ $(jq -r '.status // ""' "$f" 2>/dev/null) == pending ]]; then
+      jq -r '[.id, .text, ((.options // []) | join("|"))] | map(tostring) | join("\u001f")' "$f"
+      shopt -u nullglob
+      return 0
+    fi
+  done
+  shopt -u nullglob
+  return 1
+}
+
+write_answer() {
+  local id="$1" text="$2"
+  local file="$D/asks/$id.json"
+  [[ -f $file ]] || die "没有提问 $id"
+  local ts; ts=$(now_epoch)
+  with_lock _write_answer "$file" "$text" "$ts" || die "回答写入失败"
+  _ev_ans "$id" "$text"
+}
+
+_write_answer() {
+  local file="$1" text="$2" ts="$3"
+  local tmp="$D/.tmp.ask.$$"
+  jq --arg text "$text" --argjson ts "$ts" --arg who "$WHO" \
+     '.status = "answered" | .answer = $text | .answered_ts = $ts | .answered_by = $who' \
+     "$file" > "$tmp" 2>/dev/null && mv -f "$tmp" "$file" || { rm -f "$tmp"; return 1; }
+}
+
+expire_ask() {
+  local id="$1"
+  local file="$D/asks/$id.json"
+  [[ -f $file ]] || return 0
+  local ts; ts=$(now_epoch)
+  with_lock _expire_ask "$file" "$ts"
+  jq -cn --argjson ts "$ts" --arg id "$id" '{ts:$ts, kind:"expired", level:"warn", id:$id, text:""}' >> "$D/events.jsonl"
+}
+
+_expire_ask() {
+  local file="$1" ts="$2"
+  local tmp="$D/.tmp.ask.$$"
+  jq --argjson ts "$ts" '.status = "expired" | .expired_ts = $ts' "$file" > "$tmp" && mv -f "$tmp" "$file"
+}
+
+cmd_ask() {
+  local text="" id="" wait_s=120
+  local -a opts=()
+  while (( $# )); do
+    case "$1" in
+      --opt|-o) opts+=("$(san "${2:-}")"); shift 2 ;;
+      --id) id="${2:-}"; shift 2 ;;
+      --wait|-w) wait_s="${2:-120}"; shift 2 ;;
+      --async) wait_s=0; shift ;;
+      -*) die "未知参数: $1" ;;
+      *) text+="${text:+ }$1"; shift ;;
+    esac
+  done
+  [[ -n $text ]] || die "问题内容不能为空"
+  [[ $wait_s =~ ^[0-9]+$ ]] || die "--wait 需要是秒数"
+  ensure_init
+  if [[ -z $id ]]; then
+    id=$(with_lock _ask_new_id) || die "无法创建提问"
+  fi
+  local ts; ts=$(now_epoch)
+  local file="$D/asks/$id.json"
+  jq -n --arg id "$id" --argjson ts "$ts" --arg text "$(san "$text")" --argjson timeout "$wait_s" \
+    --argjson opts "$(jq -cn '$ARGS.positional' --args "${opts[@]}")" \
+    '{id:$id, ts:$ts, status:"pending", text:$text, options:$opts, timeout:$timeout}' > "$file"
+  _ev_ask "$id" "$(san "$text")" "${opts[@]}"
+
+  if (( wait_s == 0 )); then
+    printf '%s\n' "$id"
+    return 0
+  fi
+
+  local end=$(( $(now_epoch) + wait_s ))
+  while :; do
+    local st; st=$(jq -r '.status // ""' "$file" 2>/dev/null)
+    if [[ $st == answered ]]; then
+      jq -r '.answer // ""' "$file"
+      return 0
+    fi
+    [[ $st == expired || -z $st ]] && return 3
+    if (( $(now_epoch) >= end )); then
+      expire_ask "$id"
+      printf 'donsole: 提问 %s 超时未回答（用户可能没开 donsole watch）\n' "$id" >&2
+      return 3
+    fi
+    sleep 0.2
+  done
+}
+
+cmd_answer() {
+  local id="${1:-}"; shift || true
+  local text="$*"
+  [[ -n $id && -n $text ]] || die "用法: donsole answer <Q编号> <回答>"
+  ensure_init
+  write_answer "$id" "$(san "$text")"
+}
+
+cmd_ask_result() {
+  local id="${1:-}" wait_s=0
+  [[ -n $id ]] || die "用法: donsole ask-result <Q编号> [--wait 秒]"
+  if [[ "${2:-}" == --wait ]]; then wait_s="${3:-0}"; fi
+  local file="$D/asks/$id.json"
+  [[ -f $file ]] || die "没有提问 $id"
+  local end=$(( $(now_epoch) + wait_s ))
+  while :; do
+    local st; st=$(jq -r '.status // ""' "$file" 2>/dev/null)
+    case "$st" in
+      answered) jq -r '.answer // ""' "$file"; return 0 ;;
+      expired) return 3 ;;
+    esac
+    (( wait_s == 0 )) && return 4
+    (( $(now_epoch) >= end )) && return 3
+    sleep 0.2
+  done
+}
+
+# 读取未读的用户消息（推进游标），结果放入 INBOX_OUT / INBOX_N
+# 游标 = 已消费的完整行数（事件行数），避免字节偏移在多字节文本上出错。
+INBOX_OUT=""
+INBOX_N=0
+event_lines() { wc -l < "$D/events.jsonl" 2>/dev/null || echo 0; }
+
+read_inbox() {
+  INBOX_OUT=""; INBOX_N=0
+  local cur_file="$D/cursors/agent"
+  local cur=0 total=0
+  [[ -f $cur_file ]] && cur=$(cat "$cur_file" 2>/dev/null)
+  [[ $cur =~ ^[0-9]+$ ]] || cur=0
+  total=$(event_lines)
+  [[ $total =~ ^[0-9]+$ ]] || total=0
+  (( total < cur )) && cur=0
+  (( total <= cur )) && return 0
+
+  local chunk
+  chunk=$(head -n "$total" "$D/events.jsonl" | tail -n +"$((cur + 1))")
+  printf '%s' "$total" > "$cur_file"
+  [[ -z $chunk ]] && return 0
+
+  INBOX_OUT=$(printf '%s\n' "$chunk" | jq -Rr --argjson tz "$TZ_OFF" '
+    fromjson?
+    | select(.kind == "msg" and (.from // "") == "user")
+    | ((.ts + $tz) | strftime("%H:%M")) as $t
+    | "[" + $t + "] " + (.text // "")' 2>/dev/null)
+  [[ -n $INBOX_OUT ]] || INBOX_OUT=""
+  (( ${#INBOX_OUT} > 0 )) && INBOX_N=$(printf '%s\n' "$INBOX_OUT" | grep -c '')
+  return 0
+}
+
+inbox_count() {
+  local cur_file="$D/cursors/agent"
+  local cur=0 total=0 n
+  [[ -f $cur_file ]] && cur=$(cat "$cur_file" 2>/dev/null)
+  [[ $cur =~ ^[0-9]+$ ]] || cur=0
+  total=$(event_lines)
+  [[ $total =~ ^[0-9]+$ ]] || total=0
+  (( total < cur )) && cur=0
+  (( total <= cur )) && { printf '0'; return; }
+  n=$(head -n "$total" "$D/events.jsonl" | tail -n +"$((cur + 1))" |
+      jq -Rr 'fromjson? | select(.kind=="msg" and (.from//"")=="user") | 1' 2>/dev/null | grep -c '' || true)
+  printf '%s' "${n:-0}"
+}
+
+cmd_read() {
+  local as_json=""
+  [[ "${1:-}" == "--json" ]] && as_json=1
+  ensure_init
+  read_inbox
+  if [[ -n $as_json ]]; then
+    jq -cn --argjson n "$INBOX_N" --arg text "$INBOX_OUT" '{count:$n, messages:($text | split("\n") | map(select(length>0)))}'
+    return 0
+  fi
+  [[ -n $INBOX_OUT ]] && printf '%s\n' "$INBOX_OUT" 2>/dev/null
+  return 0
+}
+
+cmd_wait() {
+  local wait_s=60 as_json=""
+  while (( $# )); do
+    case "$1" in
+      --timeout|-t) wait_s="${2:-60}"; shift 2 ;;
+      --json) as_json=1; shift ;;
+      *) die "未知参数: $1" ;;
+    esac
+  done
+  [[ $wait_s =~ ^[0-9]+$ ]] || die "--timeout 需要是秒数"
+  ensure_init
+  local end=$(( $(now_epoch) + wait_s ))
+  while :; do
+    read_inbox
+    if (( INBOX_N > 0 )); then
+      if [[ -n $as_json ]]; then
+        jq -cn --argjson n "$INBOX_N" --arg text "$INBOX_OUT" '{count:$n, messages:($text | split("\n") | map(select(length>0)))}'
+      else
+        printf '%s\n' "$INBOX_OUT" 2>/dev/null
+      fi
+      return 0
+    fi
+    if (( $(now_epoch) >= end )); then
+      [[ -n $as_json ]] && printf '{"count":0,"messages":[]}\n'
+      return 3
+    fi
+    sleep 0.25
+  done
+}
+
+print_events() {
+  tail -n "$1" "$D/events.jsonl" | jq -Rr --argjson tz "$TZ_OFF" --arg only "${2:-}" "$EV_JQ" 2>/dev/null |
+  while IFS=$'\x1f' read -r kind t tag body; do
+    printf '  %s  %-5s %s\n' "$t" "$tag" "$body" 2>/dev/null
+  done
+}
+
+cmd_tail() {
+  local n=20 follow=0 only=""
+  while (( $# )); do
+    case "$1" in
+      -n|--lines) n="${2:-20}"; shift 2 ;;
+      -f|--follow) follow=1; shift ;;
+      --shell) only="out"; shift ;;
+      *) die "未知参数: $1" ;;
+    esac
+  done
+  ensure_init
+  print_events "$n" "$only"
+  (( follow == 1 )) || return 0
+  local size; size=$(file_size "$D/events.jsonl")
+  while :; do
+    sleep 0.4
+    local now; now=$(file_size "$D/events.jsonl" 2>/dev/null || echo 0)
+    (( now < size )) && size=0
+    if (( now > size )); then
+      tail -c +$((size + 1)) "$D/events.jsonl" |
+        jq -Rr --argjson tz "$TZ_OFF" --arg only "$only" "$EV_JQ" 2>/dev/null |
+        while IFS=$'\x1f' read -r kind t tag body; do
+          printf '  %s  %-5s %s\n' "$t" "$tag" "$body" 2>/dev/null 2>/dev/null
+        done
+      size=$now
+    fi
+  done
+}
+
+cmd_exec() {
+  [[ "${1:-}" == "--" ]] && shift
+  (( $# > 0 )) || die "用法: donsole exec -- <命令...>"
+  ensure_init
+  local rcfile; rcfile=$(mktemp "$D/.rc.XXXXXX")
+  _ev log step "▶ \$ $*"
+  {
+    "$@" 2>&1
+    printf '%s' "$?" > "$rcfile"
+  } | while IFS= read -r line; do
+    _ev log out "$(san "$line")"
+    printf '%s\n' "$line"
+  done
+  local rc; rc=$(cat "$rcfile" 2>/dev/null || echo 1)
+  [[ $rc =~ ^[0-9]+$ ]] || rc=1
+  rm -f "$rcfile"
+  if [[ $rc == 0 ]]; then
+    _ev log ok "✓ \$ $* (exit 0)"
+  else
+    _ev log warn "✗ \$ $* (exit $rc)"
+  fi
+  return "$rc"
+}
+
+cmd_reset() {
+  [[ "${1:-}" == "--yes" ]] || die "会清空 $D 下的全部进度/日志。确认请加 --yes"
+  [[ -n $D && $D != "/" && $D != "$HOME" && ${#D} -gt 1 ]] || die "状态目录异常，拒绝删除: $D"
+  rm -rf "$D"
+  printf '  已清空 %s\n' "$D"
+}
+
+# --------------------------------------------------------------------------
+# 渲染
+# --------------------------------------------------------------------------
+
+FRAME=()
+MAXW=100
+IN_WIDTH=0
+PEND_ID=""
+PEND_TEXT=""
+PEND_OPTS=()
+
+add_row() {
+  local color="$1" text="$2"
+  dtrunc "$text" "$MAXW"
+  FRAME+=("${color}${REPLY}${C_RST}")
+}
+
+add_sep() {
+  local width=$(( MAXW - 2 )) s
+  (( width < 1 )) && width=1
+  printf -v s '%*s' "$width" ''
+  s=${s// /─}
+  FRAME+=("${C_DIM}  ${s}${C_RST}")
+}
+
+build_frame() {
+  local W="$1" H="$2" input="$3" status="$4"
+  MAXW=$(( W - 1 ))
+  FRAME=()
+  PEND_ID=""; PEND_TEXT=""; PEND_OPTS=()
+
+  local pname="?" ptitle="" pphase="" pprog=0
+  if [[ -f $D/project.json ]]; then
+    IFS=$'\x1f' read -r pname ptitle pphase pprog < <(jq -r '[.name // "?", .title // "", .phase // "", ((.progress // 0) | tostring)] | map(tostring) | join("\u001f")' "$D/project.json" 2>/dev/null)
+  fi
+  [[ -n $pname ]] || pname="?"
+  [[ $pprog =~ ^[0-9]+$ ]] || pprog=0
+
+  local total=0 done_n=0 active=""
+  if [[ -f $D/tasks.json ]]; then
+    IFS=$'\x1f' read -r total done_n active < <(jq -r '
+      [(.items | length),
+       ([.items[] | select(.status == "done")] | length),
+       ([.items[] | select(.status == "active") | .id] | first // "")] | map(tostring) | join("\u001f")' "$D/tasks.json" 2>/dev/null)
+  fi
+  [[ $total =~ ^[0-9]+$ ]] || total=0
+  [[ $done_n =~ ^[0-9]+$ ]] || done_n=0
+
+  # --- 头部
+  local head="  DONSOLE · ${pname}" sub=""
+  [[ -n $pphase ]] && sub+=" · ${pphase}"
+  [[ -n $ptitle && $ptitle != "$pphase" ]] && sub+=" · ${ptitle}"
+  [[ -n $sub ]] && head+="$sub"
+  add_row "$C_B" "$head"
+
+  local bw=$(( W - 30 )) fill filled empty bar
+  (( bw > 32 )) && bw=32
+  (( bw < 12 )) && bw=12
+  fill=$(( pprog * bw / 100 ))
+  (( fill > bw )) && fill=$bw
+  printf -v filled '%*s' "$fill" ''
+  filled=${filled// /█}
+  printf -v empty '%*s' $(( bw - fill )) ''
+  empty=${empty// /░}
+  bar="  ${filled}${empty} ${pprog}%"
+  (( total > 0 )) && bar+="   任务 ${done_n}/${total}"
+  [[ -n $active ]] && bar+=" · 进行中 #${active}"
+  local bcolor=$C_GRN
+  (( pprog < 70 )) && bcolor=$C_YEL
+  (( pprog < 30 )) && bcolor=$C_RED
+  add_row "$bcolor" "$bar"
+
+  add_sep
+
+  # --- 任务面板
+  local -a trows=() tcols=()
+  if [[ -f $D/tasks.json ]] && (( total > 0 )); then
+    local tid tst ttitle
+    while IFS=$'\x1f' read -r tid tst ttitle; do
+      local icon color
+      case "$tst" in
+        done) icon='✓'; color=$C_GRN ;;
+        active) icon='▶'; color=$C_YEL ;;
+        failed) icon='✗'; color=$C_RED ;;
+        *) icon='·'; color=$C_DIM ;;
+      esac
+      trows+=("  ${icon} #${tid}  ${ttitle}")
+      tcols+=("$color")
+    done < <(jq -r '.items | sort_by(.id)[] | [(.id|tostring), .status, .title] | map(tostring) | join("\u001f")' "$D/tasks.json" 2>/dev/null)
+  fi
+  local max_tasks=$(( H - 12 ))
+  (( max_tasks > 8 )) && max_tasks=8
+  (( max_tasks < 0 )) && max_tasks=0
+  local nshow=${#trows[@]}
+  (( nshow > max_tasks )) && nshow=$max_tasks
+  local tasks_rows
+  if (( nshow == 0 )); then
+    add_row "$C_DIM" "  （暂无任务）"
+    tasks_rows=1
+  else
+    local i
+    for (( i = 0; i < nshow; i++ )); do add_row "${tcols[i]}" "${trows[i]}"; done
+    tasks_rows=$nshow
+  fi
+
+  add_sep
+
+  # --- 待回答提问
+  local ask_n; ask_n=$(pending_count)
+  local ask_line=""
+  if (( ask_n > 0 )); then
+    local fields
+    fields=$(first_pending) || fields=""
+    if [[ -n $fields ]]; then
+      local aid atext aopts
+      IFS=$'\x1f' read -r aid atext aopts <<< "$fields"
+      PEND_ID="$aid"; PEND_TEXT="$atext"
+      if [[ -n $aopts ]]; then
+        IFS='|' read -r -a PEND_OPTS <<< "$aopts"
+      fi
+      ask_line="  ? [${aid}] ${atext}"
+      local k=0 opt
+      for opt in "${PEND_OPTS[@]}"; do
+        k=$((k + 1))
+        ask_line+="   ${k})${opt}"
+      done
+      (( ask_n > 1 )) && ask_line+="  (+$((ask_n - 1)))"
+      ask_line+="   ← 输入或按数字回答"
+    fi
+  fi
+
+  # --- 事件流
+  local bottom=3
+  (( ask_n > 0 )) && bottom=4
+  local ev_n=$(( H - 4 - tasks_rows - bottom ))
+  (( ev_n < 1 )) && ev_n=1
+
+  local -a evrows=() evcols=()
+  local kind t tag body color
+  while IFS=$'\x1f' read -r kind t tag body; do
+    [[ -z $t ]] && continue
+    color=""
+    case "$kind" in
+      log) case "$tag" in
+             OK) color=$C_GRN ;;
+             WARN) color=$C_YEL ;;
+             ERR|ERROR) color=$C_RED ;;
+             STEP) color="${C_B}${C_BLU}" ;;
+             OUT) color=$C_DIM ;;
+             *) color="" ;;
+           esac ;;
+      msg) [[ $tag == HUMAN ]] && color=$C_CYN || color=$C_MAG ;;
+      ask) color="${C_B}${C_YEL}" ;;
+      answer) color=$C_GRN ;;
+      expired) color=$C_RED ;;
+      *) color=$C_DIM ;;
+    esac
+    evrows+=("$(printf '  %s  %-5s %s' "$t" "$tag" "$body")")
+    evcols+=("$color")
+  done < <(tail -n 400 "$D/events.jsonl" 2>/dev/null | jq -Rr --argjson tz "$TZ_OFF" --arg only "" "$EV_JQ" 2>/dev/null)
+
+  local n_ev=${#evrows[@]}
+  local start=$(( n_ev - ev_n ))
+  (( start < 0 )) && start=0
+  if (( n_ev == 0 )); then
+    add_row "$C_DIM" "  （暂无日志）"
+  else
+    local i
+    for (( i = start; i < n_ev; i++ )); do add_row "${evcols[i]}" "${evrows[i]}"; done
+  fi
+
+  # 留白，让提问行贴近输入框
+  local want=$(( H - bottom )) cur=${#FRAME[@]}
+  while (( cur < want )); do
+    FRAME+=("")
+    cur=$((cur + 1))
+  done
+
+  [[ -n $ask_line ]] && add_row "${C_B}${C_YEL}" "$ask_line"
+  add_sep
+
+  # 输入行
+  local shown="$input" avail=$(( W - 8 ))
+  while (( ${#shown} > 0 )); do
+    dwidth "$shown"
+    (( DW <= avail )) && break
+    shown=${shown:1}
+  done
+  add_row "$C_B" "  > ${shown}"
+  dwidth "$shown"
+  IN_WIDTH=$DW
+
+  # 提示 / 状态行
+  if [[ -n $status ]]; then
+    add_row "$C_GRN" "  ✓ ${status}"
+  else
+    local clock; clock=$(date +%H:%M:%S)
+    add_row "$C_DIM" "  ${clock}  Enter 发送 · /log 记日志 · /help 命令 · Ctrl-C 退出"
+  fi
+}
+
+draw_frame() {
+  local H="$1" out="" i=1 line
+  for line in "${FRAME[@]}"; do
+    out+=$'\033['"${i}"';1H'"${line}"$'\033[K'
+    i=$((i + 1))
+  done
+  out+=$'\033[J'
+  local row=$(( H - 1 ))
+  local col=$(( 5 + IN_WIDTH ))
+  out+=$'\033['"${row}"';'"${col}"'H'$'\033[?25h'
+  printf '%s' "$out"
+}
+
+cmd_board() {
+  local rows="${DONSOLE_ROWS:-40}" cols="${DONSOLE_COLS:-100}" r c
+  if [[ -t 1 ]]; then
+    read -r r c < <(stty size </dev/tty 2>/dev/null) || true
+    [[ ${r:-} =~ ^[0-9]+$ ]] && rows=$r
+    [[ ${c:-} =~ ^[0-9]+$ ]] && cols=$c
+  fi
+  ensure_init
+  build_frame "$cols" "$rows" "" ""
+  local out="" line
+  for line in "${FRAME[@]}"; do
+    out+="$line"$'\n'
+  done
+  printf '%s' "$out" 2>/dev/null
+}
+
+# --------------------------------------------------------------------------
+# 交互式终端
+# --------------------------------------------------------------------------
+
+WATCH_QUIT=0
+STATUS=""
+
+watch_submit() {
+  local line="$1"
+  case "$line" in
+    /help|/h|/?)
+      STATUS="直接输入=发给 agent · /log 文本 · /ask 文本 · /answer 文本 · /quit"
+      ;;
+    "/log "*)
+      local txt="${line#/log }"
+      if [[ -z ${txt// /} ]]; then STATUS="日志内容为空"; else
+        ( cmd_log "$txt" ) >/dev/null 2>&1 && STATUS="已写入共享日志" || STATUS="写入失败"
+      fi
+      ;;
+    "/say "*|"/msg "*)
+      local txt="${line#* }"
+      if [[ -z ${txt// /} ]]; then STATUS="消息为空"; else
+        ( cmd_say "$txt" ) >/dev/null 2>&1 && STATUS="已发送给 agent" || STATUS="发送失败"
+      fi
+      ;;
+    "/ask "*)
+      local txt="${line#/ask }"
+      if [[ -z ${txt// /} ]]; then STATUS="问题为空"; else
+        ( cmd_say "问: $txt" ) >/dev/null 2>&1 && STATUS="已发送给 agent" || STATUS="发送失败"
+      fi
+      ;;
+    "/quit"|"/q"|"/exit") WATCH_QUIT=1 ;;
+    "/"*) STATUS="未知命令: $line" ;;
+    *)
+      if [[ -n $PEND_ID ]]; then
+        local ans="$line"
+        if (( ${#PEND_OPTS[@]} > 0 )) && [[ $line =~ ^[0-9]+$ ]]; then
+          local idx=$((line - 1))
+          if (( idx >= 0 && idx < ${#PEND_OPTS[@]} )); then
+            ans="${PEND_OPTS[idx]}"
+          fi
+        fi
+        if ( write_answer "$PEND_ID" "$ans" ) >/dev/null 2>&1; then
+          STATUS="已回答 ${PEND_ID}: ${ans}"
+        else
+          STATUS="回答失败（提问可能已超时）"
+        fi
+      else
+        cmd_say "$line" >/dev/null && STATUS="已发送给 agent"
+      fi
+      ;;
+  esac
+}
+
+cmd_watch() {
+  [[ -t 0 && -t 1 ]] || die "donsole watch 需要真实终端；快照请用 donsole board"
+  ensure_init
+  WHO=user
+
+  local saved; saved=$(stty -g)
+  local input="" key rc
+  local -a hist=()
+  local hidx=0 prev_sig=""
+
+  cleanup_watch() {
+    trap - EXIT INT TERM
+    stty "$saved" 2>/dev/null
+    printf '\033[?25h\033[?1049l'
+  }
+
+  stty -echo -icanon min 1 time 0
+  printf '\033[?1049h\033[?25l'
+  trap 'cleanup_watch; exit 130' INT TERM
+  trap 'cleanup_watch' EXIT
+
+  while :; do
+    local rows=24 cols=80 r c
+    read -r r c < <(stty size </dev/tty 2>/dev/null) || true
+    [[ ${r:-} =~ ^[0-9]+$ ]] && rows=$r
+    [[ ${c:-} =~ ^[0-9]+$ ]] && cols=$c
+    (( rows < 10 )) && rows=10
+    (( cols < 40 )) && cols=40
+
+    build_frame "$cols" "$rows" "$input" "$STATUS"
+    local sig="${FRAME[*]}"
+    if [[ $sig != "$prev_sig" ]]; then
+      draw_frame "$rows"
+      prev_sig="$sig"
+    fi
+
+    key=""
+    IFS= read -rsn1 -t 0.3 key
+    rc=$?
+    if (( rc > 128 )); then continue; fi
+    if (( rc != 0 )); then break; fi
+
+    STATUS=""
+    # 回车在 `read -n1` 下会被吃掉换行符，返回空串
+    case "$key" in
+      ""|$'\n'|$'\r')
+        if [[ -n $input ]]; then
+          hist+=("$input"); hidx=${#hist[@]}
+          local submitted="$input"
+          input=""
+          watch_submit "$submitted"
+        elif [[ -n $PEND_ID ]]; then
+          STATUS="请输入回答，或按数字选择选项"
+        fi
+        ;;
+      $'\x7f'|$'\x08')
+        [[ -n $input ]] && input=${input%?}
+        ;;
+      $'\x15')
+        input=""
+        ;;
+      $'\x0c')
+        prev_sig=""
+        ;;
+      $'\e')
+        local seq=""
+        IFS= read -rsn2 -t 0.05 seq
+        case "$seq" in
+          '[A') if (( ${#hist[@]} > 0 )); then (( hidx > 0 )) && hidx=$((hidx - 1)); input="${hist[hidx]:-}"; fi ;;
+          '[B') if (( ${#hist[@]} > 0 )); then (( hidx < ${#hist[@]} - 1 )) && hidx=$((hidx + 1)); input="${hist[hidx]:-}"; fi ;;
+          '[C'|'[D') : ;;
+          *) WATCH_QUIT=1 ;;
+        esac
+        ;;
+      *)
+        if [[ $key != [[:cntrl:]] ]]; then
+          if [[ -z $input ]] && [[ -n $PEND_ID ]] && (( ${#PEND_OPTS[@]} > 0 )) && [[ $key =~ ^[1-9]$ ]]; then
+            local idx=$((key - 1))
+            if (( idx < ${#PEND_OPTS[@]} )); then
+              if ( write_answer "$PEND_ID" "${PEND_OPTS[idx]}" ) >/dev/null 2>&1; then
+                STATUS="已回答 ${PEND_ID}: ${PEND_OPTS[idx]}"
+              else
+                STATUS="回答失败（提问可能已超时）"
+              fi
+              continue
+            fi
+          fi
+          input+="$key"
+        fi
+        ;;
+    esac
+
+    (( WATCH_QUIT == 1 )) && break
+  done
+
+  cleanup_watch
+  return 0
+}
+
+# --------------------------------------------------------------------------
+# 会话：donsole-d（自带终端模拟器）+ Unix socket API
+# --------------------------------------------------------------------------
+
+daemon() { python3 "$(self_dir)/donsole-d.py" "$@"; }
+socket_path() {
+  local f="$D/shell/sockpath" sp
+  if [[ -s $f ]]; then
+    sp=$(cat "$f" 2>/dev/null)
+    if [[ -n $sp ]]; then printf '%s' "$sp"; return 0; fi
+  fi
+  sp="/tmp/donsole-$(short_hash "$D").sock"
+  mkdir -p "$D/shell" 2>/dev/null && printf '%s' "$sp" > "$f" 2>/dev/null
+  printf '%s' "$sp"
+}
+
+session_running() {
+  local sp; sp=$(socket_path)
+  [[ -S $sp ]] || return 1
+  daemon ping --dir "$D" --sock "$sp" >/dev/null 2>&1
+}
+
+start_server() {
+  local i sp
+  sp=$(socket_path)
+  for (( i = 0; i < 20; i++ )); do
+    session_running && return 0
+    sleep 0.05
+  done
+  rm -f "$sp"
+  mkdir -p "$D/shell"
+  local spawn=(python3 "$(self_dir)/donsole-d.py" serve --dir "$D" --sock "$sp")
+  if command -v setsid >/dev/null 2>&1; then
+    ( cd "$(dirname "$D")" && DONSOLE_DIR="$D" exec setsid -f "${spawn[@]}" </dev/null >"$D/shell/server.log" 2>&1 )
+  else
+    ( cd "$(dirname "$D")" && DONSOLE_DIR="$D" nohup "${spawn[@]}" </dev/null >"$D/shell/server.log" 2>&1 & )
+  fi
+  for (( i = 0; i < 160; i++ )); do
+    session_running && return 0
+    sleep 0.05
+  done
+  cat "$D/shell/server.log" >&2 2>/dev/null
+  return 1
+}
+
+cmd_open() {
+  ensure_init
+  start_server || die "会话启动失败，看 $D/shell/server.log"
+  printf '%s\n' "$(socket_path)"
+}
+
+_cmd_attach() {
+  [[ -t 0 && -t 1 ]] || die "donsole attach 需要真实终端"
+  ensure_init
+  session_running || die "没有正在运行的会话（先 donsole shell / donsole open）"
+  exec python3 "$(self_dir)/donsole-d.py" attach --dir "$D" --sock "$(socket_path)" --mosaic "$(asset_dir)/mosaic.rgb"
+}
+
+cmd_attach() { _cmd_attach; }
+
+gui_binary() {
+  local c
+  for c in "$(self_dir)/../build/donsole-t" "$(self_dir)/donsole-t" "$(command -v donsole-t 2>/dev/null)"; do
+    [[ -n $c && -x $c ]] && { printf '%s' "$c"; return 0; }
+  done
+  return 1
+}
+
+cmd_shell() {
+  [[ -t 0 && -t 1 ]] || die "donsole shell 需要真实终端；agent 请用 donsole run / look"
+  ensure_init
+  local sp; sp=$(socket_path)
+  if session_running; then
+    printf '  会话已在运行，用文本方式接入（Ctrl-A d 脱离）\n'
+    exec python3 "$(self_dir)/donsole-d.py" attach --dir "$D" --sock "$sp" --mosaic "$(asset_dir)/mosaic.rgb"
+  fi
+  local bin
+  if bin=$(gui_binary); then
+    printf '  打开 donsole-t 窗口…\n'
+    exec "$bin" --dir "$D" --socket "$sp" --wallpaper "$(asset_dir)/wallpaper-2560x1600.jpg"
+  fi
+  printf '  没有编译好的 donsole-t，用内置文本终端\n'
+  start_server || die "会话启动失败，看 $D/shell/server.log"
+  exec python3 "$(self_dir)/donsole-d.py" attach --dir "$D" --sock "$sp" --mosaic "$(asset_dir)/mosaic.rgb"
+}
+
+cmd_info() {
+  ensure_init
+  session_running || { printf 'donsole: 没有正在运行的会话\n' >&2; return 2; }
+  daemon info --dir "$D" --sock "$(socket_path)"
+}
+
+cmd_output() {
+  local since=0 raw=""
+  while (( $# )); do
+    case "$1" in
+      --since|-s) since="${2:-0}"; shift 2 ;;
+      --raw) raw="--raw"; shift ;;
+      *) die "未知参数: $1" ;;
+    esac
+  done
+  ensure_init
+  session_running || { printf 'donsole: 没有正在运行的会话\n' >&2; return 2; }
+  daemon output --since "$since" ${raw:+--raw} --dir "$D" --sock "$(socket_path)"
+}
+
+cmd_stream() {
+  local since=0 raw="" timeout=0
+  while (( $# )); do
+    case "$1" in
+      --since|-s) since="${2:-0}"; shift 2 ;;
+      --raw) raw="--raw"; shift ;;
+      --timeout|-t) timeout="${2:-0}"; shift 2 ;;
+      *) die "未知参数: $1" ;;
+    esac
+  done
+  ensure_init
+  session_running || { printf 'donsole: 没有正在运行的会话\n' >&2; return 2; }
+  daemon stream --since "$since" ${raw:+--raw} ${timeout:+--timeout "$timeout"} --dir "$D" --sock "$(socket_path)"
+}
+
+cmd_clear() {
+  ensure_init
+  session_running || { printf 'donsole: 没有正在运行的会话\n' >&2; return 2; }
+  daemon clear --dir "$D" --sock "$(socket_path)"
+}
+
+cmd_type() {
+  local data=""
+  while (( $# )); do
+    case "$1" in
+      --cmd|-c) data="${2:-}"; shift 2 ;;
+      *) data+="${data:+ }$1"; shift ;;
+    esac
+  done
+  ensure_init
+  if ! session_running; then
+    printf 'donsole: 没有正在运行的会话（让用户运行 donsole）\n' >&2
+    return 2
+  fi
+  daemon type --dir "$D" --sock "$(socket_path)" --cmd "$data"
+}
+
+cmd_look() {
+  local n=60
+  while (( $# )); do
+    case "$1" in
+      -n|--lines) n="${2:-60}"; shift 2 ;;
+      *) die "未知参数: $1" ;;
+    esac
+  done
+  ensure_init
+  session_running || die "没有正在运行的会话"
+  daemon dump --lines "$n" --dir "$D" --sock "$(socket_path)"
+}
+
+cmd_close() {
+  ensure_init
+  if session_running; then
+    daemon stop --dir "$D" --sock "$(socket_path)" >/dev/null 2>&1
+    printf '  已关闭\n'
+  else
+    printf '  没有正在运行的会话\n'
+  fi
+  rm -f "$D/shell/sockpath" 2>/dev/null
+  SOCK_PATH=""
+}
+
+cmd_run() {
+  local timeout=120 cmd=""
+  while (( $# )); do
+    case "$1" in
+      --timeout|-t) timeout="${2:-120}"; shift 2 ;;
+      --) shift; cmd="$*"; break ;;
+      -*) die "未知参数: $1" ;;
+      *) cmd+="${cmd:+ }$1"; shift ;;
+    esac
+  done
+  [[ -n ${cmd// /} ]] || die "用法: donsole run '<命令>' [--timeout 秒]"
+  ensure_init
+  if ! session_running; then
+    printf 'donsole: 没有正在运行的会话（让用户运行 donsole shell 或 donsole open）\n' >&2
+    return 2
+  fi
+  _ev log out "agent \$ $(san "$cmd")"
+  daemon exec --timeout "$timeout" --dir "$D" --sock "$(socket_path)" --cmd "$cmd"
+}
+
+asset_dir() { printf '%s/assets' "$(cd "$(self_dir)/.." && pwd)"; }
+tools_dir() { printf '%s/tools' "$(cd "$(self_dir)/.." && pwd)"; }
+
+cmd_doctor() {
+  local ok="" warn="" bad=""
+  add_ok()   { ok+="    ✓ $1"$'\n'; }
+  add_warn() { warn+="    ! $1"$'\n'; }
+  add_bad()  { bad+="    ✗ $1"$'\n'; }
+
+  printf '\n  donsole %s · 环境检查\n\n' "$VERSION"
+  if (( BASH_VERSINFO[0] >= 4 )); then add_ok "bash ${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}"; else add_warn "bash ${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}（建议 4.4+）"; fi
+  if command -v jq >/dev/null 2>&1; then add_ok "jq $(jq --version 2>/dev/null | tr -d 'jq-')"; else add_bad "jq 缺失（apt install jq）"; fi
+  if command -v python3 >/dev/null 2>&1; then add_ok "python3 $(python3 -V 2>&1 | awk '{print $2}')"; else add_bad "python3 缺失（会话需要）"; fi
+  if [[ ${COLORTERM:-} == *truecolor* || ${TERM_PROGRAM:-} == * ]]; then add_ok "真彩色终端（背景图可用）"; else add_warn "没有 COLORTERM=truecolor：背景会退化成纯色"; fi
+  if command -v flock >/dev/null 2>&1; then add_ok "flock 已安装"; else add_warn "flock 缺失，已自动改用 mkdir 锁"; fi
+  if [[ -f "$(asset_dir)/mosaic.rgb" ]]; then add_ok "背景马赛克素材已安装"; else add_warn "缺少 assets/mosaic.rgb"; fi
+  local gb; if gb=$(gui_binary); then add_ok "原生窗口 donsole-t: $gb"; else add_warn "未构建 donsole-t（./build.sh），将用文本终端"; fi
+
+  ensure_init
+  printf '  状态目录 %s\n' "$D"
+  local sp; sp=$(socket_path)
+  if session_running; then
+    add_ok "会话运行中：$sp"
+  else
+    add_warn "会话未启动：$sp"
+    local log="$D/shell/server.log"
+    if [[ -s $log ]]; then
+      add_warn "server.log 末尾：$(tail -n 2 "$log" | tr '\n' ' ' | cut -c1-160)"
+    fi
+  fi
+
+  [[ -n $bad ]] && printf '%s' "$bad"
+  [[ -n $warn ]] && printf '%s' "$warn"
+  [[ -n $ok ]] && printf '%s' "$ok"
+  printf '\n'
+}
+
+# --------------------------------------------------------------------------
+# 帮助
+# --------------------------------------------------------------------------
+
+cmd_help() {
+  cat <<'EOF' 2>/dev/null
+donsole — deepseek-harness-console
+人类终端与 DSH agent 共享的项目控制台。
+
+用法:
+  donsole                            在内置终端里进入共享会话（自带背景，不依赖 Konsole）
+  donsole shell                      同上
+  donsole attach                     接入已在运行的会话（可多端同时接）
+  donsole open                       只在后台开会话，不接入
+  donsole close                      关掉会话
+  donsole doctor                     检查环境
+  donsole watch                      交互式看板（看进度/日志、回消息、答问题）
+  donsole board                      非交互快照（可管道、可截图）
+  donsole status [--json]            摘要：进度 / 任务 / 未读 / 最近日志
+
+给 agent 用的上报接口:
+  donsole prog <0-100> [--msg 说明] [--phase 阶段]
+  donsole phase <阶段名>
+  donsole title <当前动作>
+  donsole task add <标题> [--note 备注]          → 打印 #id
+  donsole task start|done|fail <id> [备注]
+  donsole task list [--json]
+  donsole log <文本> [--level info|ok|warn|error|step]
+  donsole tell <文本>                给用户发一条消息（不等待）
+  donsole ask <问题> [--opt 选项]... [--wait 秒]
+                                     提问并阻塞等待回答；超时退出码 3
+  donsole ask --async ...            只提问，打印 Q 编号
+  donsole ask-result <Q编号> [--wait 秒]
+
+人与 agent 之间:
+  donsole say <文本>                 用户 → agent 消息
+  donsole answer <Q编号> <回答>      在别的终端回答问题
+  donsole read [--json]              读取未读消息（不阻塞）
+  donsole wait [--timeout 秒]        阻塞等消息，超时退出码 3
+  donsole tail [-n 20] [-f]          原始日志流
+  donsole exec -- <命令...>          在 agent 侧执行命令并把输出写进共享日志
+  donsole run '<命令>' [--timeout 秒] 在这个终端会话里执行（用户看得见），
+                                     返回它的输出和退出码；--bg 只输入不等结果
+  donsole look [-n 60]               抓会话当前屏幕（含回滚）
+  donsole type --cmd '文本\n'        直接往会话里打字（\n \x7f \e[A 转义有效）
+  donsole output [--since N] [--raw] 读原始输出流（seq 之后的部分）
+  donsole stream [--since N] [-t 秒] 持续订阅输出流
+  donsole info                       会话信息（pid/尺寸/seq/uptime）
+  donsole clear                      清屏（保留 scrollback 之外的缓冲），看用户在干什么
+
+会话里就是一个普通 bash：
+  d say "先别动 R25"                  d 是 donsole 的别名，在会话里说话/记日志/提问
+  Ctrl-A d 脱离 · donsole attach 再接回 · donsole close 关掉
+
+其它:
+  donsole init                       初始化 .donsole
+  donsole path                       打印状态目录
+  donsole reset --yes                清空
+
+状态目录: --dir / $DONSOLE_DIR / 最近的 .donsole（否则当前目录）
+EOF
+}
+
+# --------------------------------------------------------------------------
+# 入口
+# --------------------------------------------------------------------------
+
+main() {
+  setup_colors ""
+  compute_tz
+
+  if [[ "${1:-}" == "exec" || "${1:-}" == "--" ]]; then
+    shift
+    init_env
+    cmd_exec "$@"
+    exit $?
+  fi
+
+  local args=("$@") out=() i
+  for (( i = 0; i < ${#args[@]}; i++ )); do
+    case "${args[i]}" in
+      --dir) OPT_DIR="${args[i+1]:-}"; i=$((i + 1)) ;;
+      --dir=*) OPT_DIR="${args[i]#*=}" ;;
+      --who) OPT_WHO="${args[i+1]:-}"; i=$((i + 1)) ;;
+      --who=*) OPT_WHO="${args[i]#*=}" ;;
+      *) out+=("${args[i]}") ;;
+    esac
+  done
+  set -- "${out[@]}"
+
+  local cmd=""
+  if (( $# == 0 )); then
+    if [[ ! -t 0 || ! -t 1 ]]; then
+      cmd="status"
+    elif [[ ${KONSOLE_PROFILE_NAME:-} == donsole ]]; then
+      cmd="shell"
+    elif [[ -n ${WAYLAND_DISPLAY:-}${DISPLAY:-} ]] && command -v konsole >/dev/null 2>&1; then
+      cmd="shell"
+    else
+      cmd="shell"
+    fi
+  else
+    cmd="$1"; shift
+  fi
+
+  case "$cmd" in
+    console)    init_env; cmd_shell ;;
+    doctor)     init_env; cmd_doctor ;;
+    init)       init_env; cmd_init ;;
+    path)       init_env; cmd_path ;;
+    status|st|s) init_env; cmd_status "$@" ;;
+    prog|progress|p) init_env; cmd_prog "$@" ;;
+    phase)      init_env; cmd_phase "$@" ;;
+    title)      init_env; cmd_title "$@" ;;
+    task|t|tasks) init_env; cmd_task "$@" ;;
+    log|l)      init_env; cmd_log "$@" ;;
+    say|tell)   init_env; cmd_say "$@" ;;
+    ask)        init_env; cmd_ask "$@" ;;
+    answer|ans) init_env; cmd_answer "$@" ;;
+    ask-result) init_env; cmd_ask_result "$@" ;;
+    read)       init_env; cmd_read "$@" ;;
+    wait)       init_env; cmd_wait "$@" ;;
+    tail)       init_env; cmd_tail "$@" ;;
+    watch|w)    init_env; cmd_watch ;;
+    shell|sh)   init_env; cmd_shell ;;
+    open)       init_env; cmd_open ;;
+    attach|at)  init_env; cmd_attach ;;
+    look|ls)    init_env; cmd_look "$@" ;;
+    type|key)   init_env; cmd_type "$@" ;;
+    info)       init_env; cmd_info ;;
+    output|out) init_env; cmd_output "$@" ;;
+    stream|sub) init_env; cmd_stream "$@" ;;
+    clear)      init_env; cmd_clear ;;
+    close)      init_env; cmd_close ;;
+    run)        init_env; cmd_run "$@" ;;
+    board|b)    init_env; cmd_board ;;
+    reset)      init_env; cmd_reset "$@" ;;
+    version|-V|--version) printf 'donsole %s\n' "$VERSION" ;;
+    help|-h|--help) cmd_help ;;
+    *) cmd_help; exit 1 ;;
+  esac
+}
+
+main "$@"
