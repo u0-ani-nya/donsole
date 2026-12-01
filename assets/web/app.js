@@ -236,7 +236,11 @@
   if (!termCanvas) return;
   const ctx = termCanvas.getContext('2d');
   let cur = { rows: 0, cols: 0, cw: 8, ch: 16, font: 'monospace', size: 12, glass: 0.25 };
-  let lines = [], colors = [], cursor = null;
+  let lines = [], colors = [], cursor = null, sel = null;
+  // 中文字形回退：QtWebEngine 对单一字体族的缺字形回退不如 Chrome，必须显式列出
+  const asciiFont = () => cur.size + 'px ' + cur.font + ', "Consolas", "Courier New", monospace';
+  const cjkFont = () => cur.size + 'px "Microsoft YaHei UI", "Microsoft YaHei", "SimSun", sans-serif';
+  const pickFont = (ch) => (ch && ch.codePointAt(0) >= 0x2E80 ? cjkFont() : asciiFont());
 
   function paint() {
     const dpr = window.devicePixelRatio || 1;
@@ -254,11 +258,23 @@
       ctx.fillStyle = 'rgba(8,10,18,' + cur.glass + ')';
       ctx.fillRect(0, 0, W, H);
     }
-    ctx.font = cur.size + 'px ' + cur.font;
+    // 选区高亮（画在文字下面、立绘上面）
+    if (sel && sel.length === 4) {
+      let [r1, c1, r2, c2] = sel;
+      if (r1 > r2 || (r1 === r2 && c1 > c2)) { const t = [r1, c1]; [r1, c1] = [r2, c2]; [r2, c2] = t; }
+      ctx.fillStyle = 'rgba(120,170,255,0.38)';
+      for (let r = r1; r <= r2; r++) {
+        const from = (r === r1) ? c1 : 0;
+        const to = (r === r2) ? c2 : (cur.cols - 1);
+        if (to < from) continue;
+        ctx.fillRect(from * cur.cw, r * cur.ch, (to - from + 1) * cur.cw, cur.ch);
+      }
+    }
+    ctx.font = asciiFont();
     ctx.textBaseline = 'middle';
     // 深色描边阴影：叠在立绘上也看得清
     ctx.shadowColor = 'rgba(0,0,0,0.9)';
-    ctx.shadowBlur = 3;
+    ctx.shadowBlur = 2;
     ctx.shadowOffsetX = 0;
     ctx.shadowOffsetY = 1;
 
@@ -277,10 +293,12 @@
       for (const ch of line) {
         if (ch !== ' ') {
           ctx.fillStyle = cur.fg || '#e2e8f4';
+          ctx.font = pickFont(ch);
           ctx.fillText(ch, x, r * cur.ch + cur.ch / 2);
         }
         x += cur.cw;
       }
+      ctx.font = asciiFont();
     }
     // 上色（非默认色/加粗）
     for (const [r, c, fg, bg, bold] of colors) {
@@ -288,10 +306,10 @@
       const line = lines[r] || '';
       const ch = Array.from(line)[c] || ' ';
       ctx.fillStyle = fg ? '#' + (fg & 0xffffff).toString(16).padStart(6, '0') : '#ffffff';
-      ctx.font = (bold ? 'bold ' : '') + cur.size + 'px ' + cur.font;
+      ctx.font = (bold ? 'bold ' : '') + pickFont(ch);
       ctx.fillText(ch, Array.from(line).slice(0, c).join('').length * cur.cw,
                    r * cur.ch + cur.ch / 2);
-      ctx.font = cur.size + 'px ' + cur.font;
+      ctx.font = asciiFont();
     }
     ctx.shadowColor = 'transparent';
     ctx.shadowBlur = 0;
@@ -328,6 +346,7 @@
     lines = payload.lines || [];
     colors = payload.colors || [];
     cursor = payload.cur || null;
+    sel = payload.sel || null;
     paint();
   };
   window.donsole = api;

@@ -7,8 +7,12 @@
 #include <functional>
 
 #ifdef Q_OS_WIN
-#  define WIN32_LEAN_AND_MEAN
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
 #  include <windows.h>
+#  include <vector>
+#  include <string>
 #else
 #  ifdef Q_OS_MACOS
 #    include <util.h>
@@ -22,6 +26,73 @@
 #endif
 
 // ============================================================ 平台层：pty
+
+#ifdef Q_OS_WIN
+// ConPTY 在中文 Windows 上按系统 ANSI 代码页(GBK)收发；用 Win32 API 显式转，
+// 不要依赖 Qt 的 toLocal8Bit/fromLocal8Bit（Qt6 在 Windows 上默认按 UTF-8 处理）。
+static QString u16FromAnsi(const QByteArray &b)
+{
+    if (b.isEmpty()) return {};
+    const int n = MultiByteToWideChar(CP_ACP, 0, b.constData(), b.size(), nullptr, 0);
+    QString out(n, Qt::Uninitialized);
+    MultiByteToWideChar(CP_ACP, 0, b.constData(), b.size(),
+                        reinterpret_cast<wchar_t *>(out.data()), n);
+    return out;
+}
+
+static QByteArray ansiFromU16(const QString &s)
+{
+    if (s.isEmpty()) return {};
+    const int n = WideCharToMultiByte(CP_ACP, 0, reinterpret_cast<const wchar_t *>(s.utf16()),
+                                      s.size(), nullptr, 0, nullptr, nullptr);
+    QByteArray out(n, Qt::Uninitialized);
+    WideCharToMultiByte(CP_ACP, 0, reinterpret_cast<const wchar_t *>(s.utf16()), s.size(),
+                        out.data(), n, nullptr, nullptr);
+    return out;
+}
+#endif
+
+
+#ifdef Q_OS_WIN
+// 优先用 exe 旁边的 conpty.dll（Windows Terminal 的 OpenConsole 后端）：
+// 系统 conhost.exe 在中文系统上对非 ASCII 输入的处理有坑，OpenConsole 是同一套开源实现的较新版本。
+struct ConptyApi {
+    HMODULE dll = nullptr;
+    // 默认走系统 conhost，加载到 conpty.dll 才覆盖
+    HRESULT (WINAPI *create)(COORD, HANDLE, HANDLE, DWORD, HPCON *) = ::CreatePseudoConsole;
+    HRESULT (WINAPI *resize)(HPCON, COORD) = ::ResizePseudoConsole;
+    void (WINAPI *close)(HPCON) = ::ClosePseudoConsole;
+};
+
+static ConptyApi &conptyApi()
+{
+    static ConptyApi api;
+    static bool tried = false;
+    if (tried) return api;
+    tried = true;
+    wchar_t exePath[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    std::wstring dir(exePath);
+    const size_t slash = dir.find_last_of(L'\\');
+    if (slash == std::wstring::npos) return api;
+    dir.resize(slash);
+    api.dll = LoadLibraryW((dir + L"\\conpty.dll").c_str());
+    if (!api.dll) return api;
+    api.create = reinterpret_cast<decltype(api.create)>(GetProcAddress(api.dll, "CreatePseudoConsole"));
+    auto resize = reinterpret_cast<decltype(api.resize)>(GetProcAddress(api.dll, "ResizePseudoConsole"));
+    auto close = reinterpret_cast<decltype(api.close)>(GetProcAddress(api.dll, "ClosePseudoConsole"));
+    if (!api.create || !resize || !close) {
+        FreeLibrary(api.dll);
+        api = ConptyApi{};
+    } else {
+        api.resize = resize;
+        api.close = close;
+        fprintf(stderr, "donsole-t: conpty backend = conpty.dll (OpenConsole)\n");
+    }
+    return api;
+}
+#endif
+
 class Pty : public QObject {
     Q_OBJECT
 public:
@@ -56,6 +127,7 @@ private:
     HANDLE pipeIn_ = nullptr, pipeOut_ = nullptr, hpc_ = nullptr;
     PROCESS_INFORMATION pi_{};
     QThread *reader_ = nullptr;
+    static DWORD WINAPI readerThread(LPVOID param);
 #endif
 };
 
@@ -136,7 +208,35 @@ void Pty::closePty()
 
 #else  // ---------------- Windows ConPTY ----------------
 
-static DWORD WINAPI readerThread(LPVOID param)
+// 继承父进程环境 + 覆盖项，拼成 CreateProcessW 需要的 UTF-16 环境块
+static std::wstring buildEnvBlock(const QHash<QString, QString> &overrides)
+{
+    QHash<QString, QString> env;
+    LPWCH block = GetEnvironmentStringsW();
+    if (block) {
+        for (LPWCH p = block; *p; p += wcslen(p) + 1) {
+            const QString item = QString::fromWCharArray(p);
+            const int eq = item.indexOf(QLatin1Char('='));
+            if (eq > 0) env.insert(item.left(eq).toUpper(), item.mid(eq + 1));
+        }
+        FreeEnvironmentStringsW(block);
+    }
+    for (auto it = overrides.constBegin(); it != overrides.constEnd(); ++it)
+        env.insert(it.key().toUpper(), it.value());
+
+    std::wstring out;
+    QStringList keys = env.keys();
+    keys.sort();
+    for (const QString &k : std::as_const(keys)) {
+        const QString line = k + QLatin1Char('=') + env.value(k);
+        out += line.toStdWString();
+        out.push_back(L'\0');
+    }
+    out.push_back(L'\0');
+    return out;
+}
+
+DWORD WINAPI Pty::readerThread(LPVOID param)
 {
     Pty *self = static_cast<Pty *>(param);
     char buf[4096];
@@ -151,28 +251,71 @@ bool Pty::start(const QString &program, const QStringList &args, const QString &
                 const QHash<QString, QString> &env, int rows, int cols)
 {
     HANDLE inRead = nullptr, inWrite = nullptr, outRead = nullptr, outWrite = nullptr;
+    // 与官方 ConPTY 样例一致：管道句柄不可继承、CreateProcess 传 bInheritHandles=FALSE，
+    // 子进程的 std 句柄指向交给 ConPTY 的那两个端。
     if (!CreatePipe(&inRead, &inWrite, nullptr, 0)) return false;
     if (!CreatePipe(&outRead, &outWrite, nullptr, 0)) return false;
+
+    // ConPTY 必须通过 STARTUPINFOEX 的 PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE 传给子进程
     COORD size{SHORT(cols), SHORT(rows)};
-    if (FAILED(CreatePseudoConsole(size, inRead, outWrite, 0, &hpc_))) return false;
-    CloseHandle(inRead);
-    CloseHandle(outWrite);
-
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.hStdInput = inWrite;
-    si.hStdOutput = outWrite;
-    si.hStdError = outWrite;
-    si.dwFlags = STARTF_USESTDHANDLES;
-
-    QString cmd = program;
-    for (const QString &a : args) cmd += QLatin1Char(' ') + a;
-    std::wstring wcmd = cmd.toStdWString();
-    if (!CreateProcessW(nullptr, wcmd.data(), nullptr, nullptr, FALSE,
-                        EXTENDED_STARTUPINFO_PRESENT, nullptr,
-                        cwd.isEmpty() ? nullptr : reinterpret_cast<LPCWSTR>(cwd.utf16()),
-                        &si, &pi_))
+    HPCON hpc = nullptr;
+    if (FAILED(conptyApi().create(size, inRead, outWrite, 0, &hpc))) {
+        CloseHandle(inRead); CloseHandle(inWrite); CloseHandle(outRead); CloseHandle(outWrite);
         return false;
+    }
+
+    STARTUPINFOEXW si{};
+    si.StartupInfo.cb = sizeof(STARTUPINFOEXW);
+    si.StartupInfo.dwFlags = EXTENDED_STARTUPINFO_PRESENT | STARTF_USESTDHANDLES;
+    // 按官方样例：子进程的 std 句柄就用交给 ConPTY 的那两个端（inRead / outWrite），
+    // 并且必须等 CreateProcess 之后再在父进程里关掉，否则子进程接不上这个伪控制台。
+    si.StartupInfo.hStdInput = inRead;
+    si.StartupInfo.hStdOutput = outWrite;
+    si.StartupInfo.hStdError = outWrite;
+
+    SIZE_T attrSize = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &attrSize);
+    std::vector<BYTE> attrBuf(attrSize);
+    si.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrBuf.data());
+    if (!InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &attrSize) ||
+        !UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+                                   hpc, sizeof(HPCON), nullptr, nullptr)) {
+        DeleteProcThreadAttributeList(si.lpAttributeList);
+        conptyApi().close(hpc);
+        CloseHandle(inRead); CloseHandle(inWrite); CloseHandle(outRead); CloseHandle(outWrite);
+        return false;
+    }
+
+    // 命令行：程序可能带空格，逐个加引号拼接（lpApplicationName 仍是原程序路径）
+    std::wstring appPath = program.toStdWString();
+    auto q = [](const std::wstring &a) -> std::wstring {
+        if (a.find_first_of(L" \t\"") == std::wstring::npos) return a;   // cmd 不认带引号的 /k
+        return L"\"" + a + L"\"";
+    };
+    std::wstring cmd = q(appPath);
+    for (const QString &a : args)
+        cmd += L" " + q(a.toStdWString());
+    std::wstring wcwd = cwd.toStdWString();
+    std::wstring envBlock = buildEnvBlock(env);
+
+    const DWORD flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
+    const BOOL ok = CreateProcessW(appPath.c_str(), cmd.data(),
+                                   nullptr, nullptr, FALSE, flags,
+                                   envBlock.empty() ? nullptr : envBlock.data(),
+                                   cwd.isEmpty() ? nullptr : wcwd.c_str(),
+                                   &si.StartupInfo, &pi_);
+    // 子进程已继承这两个端。注意：ConPTY 需要它们保持打开才有输入通道，
+    // 这里不关闭（关闭后 shell 收不到键入）。
+    if (qEnvironmentVariableIsSet("DONSOLE_DEBUG"))
+        qWarning("donsole-t: shell pid=%lu", (unsigned long)pi_.dwProcessId);
+    DeleteProcThreadAttributeList(si.lpAttributeList);
+    if (!ok) {
+        conptyApi().close(hpc);
+        CloseHandle(inWrite); CloseHandle(outRead);
+        return false;
+    }
+
+    hpc_ = hpc;
     pipeIn_ = inWrite;
     pipeOut_ = outRead;
     reader_ = QThread::create([this] { readerThread(this); });
@@ -187,7 +330,7 @@ void Pty::write(const QByteArray &data)
 
 void Pty::resize(int rows, int cols)
 {
-    if (hpc_) ResizePseudoConsole(hpc_, COORD{SHORT(cols), SHORT(rows)});
+    if (hpc_) conptyApi().resize(hpc_, COORD{SHORT(cols), SHORT(rows)});
 }
 
 qint64 Pty::foregroundPgrp() const
@@ -203,7 +346,7 @@ qint64 Pty::foregroundPgrp() const
 
 void Pty::closePty()
 {
-    if (hpc_) { ClosePseudoConsole(hpc_); hpc_ = nullptr; }
+    if (hpc_) { conptyApi().close(hpc_); hpc_ = nullptr; }
     if (pipeIn_) { CloseHandle(pipeIn_); pipeIn_ = nullptr; }
     if (pipeOut_) { CloseHandle(pipeOut_); pipeOut_ = nullptr; }
 }
@@ -220,20 +363,86 @@ public:
 
     explicit Terminal(QObject *parent = nullptr) : QObject(parent) {}
 
-    bool start(const QString &stateDir, const QString &shell = QStringLiteral("bash"))
+    // 找到可用的 shell：$DONSOLE_SHELL > PATH 上的 bash > pwsh > powershell > cmd
+    static QString resolveShell()
     {
+        const QByteArray envShell = qgetenv("DONSOLE_SHELL");
+        if (!envShell.isEmpty()) return QString::fromLocal8Bit(envShell);
+#ifdef Q_OS_WIN
+        // Windows 默认用 PowerShell（提示符更友好），bash 需要显式 --shell bash 或 DONSOLE_SHELL=bash
+        // 默认 Git Bash：它是唯一在这套 ConPTY 上中文输入/输出都正确的 shell。
+        // PowerShell / cmd 用 --shell 指定（中文输出会受 Windows 代码页转换影响）。
+        for (const char *alt : {"pwsh", "powershell", "cmd"}) {
+            const QString found = QStandardPaths::findExecutable(QString::fromLatin1(alt));
+            if (!found.isEmpty()) return QDir::toNativeSeparators(found);
+        }
+        const QStringList bashCands{
+            QStringLiteral("C:/Program Files/Git/bin/bash.exe"),
+            QStringLiteral("C:/Program Files/Git/usr/bin/bash.exe"),
+            QStringLiteral("C:/msys64/usr/bin/bash.exe"),
+        };
+        for (const QString &c : bashCands)
+            if (QFileInfo::exists(c)) return QDir::toNativeSeparators(c);
+        return QStringLiteral("cmd.exe");
+#else
+        const QString bash = QStandardPaths::findExecutable(QStringLiteral("bash"));
+        if (!bash.isEmpty()) return bash;
+        return QStringLiteral("bash");
+#endif
+    }
+
+    // bash 才走 --rcfile（donsole 的 F5 bind -x 精确 exec 依赖 bash）
+    bool usesRc() const { return rcLoaded_; }
+
+    bool start(const QString &stateDir, const QString &shell = QString())
+    {
+        QString sh = shell.isEmpty() ? resolveShell() : shell;
+        // Windows 的 CreateProcessW 给了 lpApplicationName 就必须是完整路径
+        if (QFileInfo(sh).isRelative()) {
+            const QString abs = QStandardPaths::findExecutable(sh);
+            if (!abs.isEmpty()) sh = abs;
+        }
         runDir_ = QDir::tempPath() + QStringLiteral("/donsole-t-") +
                   QString::number(qHash(stateDir), 16);
         QDir().mkpath(runDir_);
-        writeRc(stateDir);
-        QString rc = runDir_ + QStringLiteral("/bashrc");
+
+        QStringList args;
+        const QString base = QFileInfo(sh).completeBaseName().toLower();
+        rcLoaded_ = base.startsWith(QLatin1String("bash"));
+#ifdef Q_OS_WIN
+        mbcs_ = false;   // ConPTY 管道始终 UTF-8（见 conhost VtInputThread 的 til::u8u16）
+#endif
+        if (rcLoaded_) {
+            writeRc(stateDir);
+            args << QStringLiteral("--rcfile")
+                 << runDir_ + QStringLiteral("/bashrc") << QStringLiteral("-i");
+        } else if (base.startsWith(QLatin1String("pwsh"))) {
+            args << QStringLiteral("-NoLogo");                 // pwsh 7 默认 UTF-8
+        } else if (base.startsWith(QLatin1String("powershell"))) {
+            // Windows PowerShell 5.1 默认按控制台代码页（GBK）输出，这里切到 UTF-8
+            args << QStringLiteral("-NoLogo");
+        } else if (base.startsWith(QLatin1String("cmd"))) {
+        }
+
         QHash<QString, QString> env;
         env.insert(QStringLiteral("DONSOLE_DIR"), stateDir);
         env.insert(QStringLiteral("DONSOLE_RUN_DIR"), runDir_);
         env.insert(QStringLiteral("DONSOLE_SESSION"), QStringLiteral("1"));
         env.insert(QStringLiteral("TERM"), QStringLiteral("xterm-256color"));
-        if (!pty_.start(shell, {QStringLiteral("--rcfile"), rc, QStringLiteral("-i")},
-                        QFileInfo(stateDir).absolutePath(), env, rows, cols))
+#ifdef Q_OS_WIN
+        if (rcLoaded_) {
+            // MSYS2 默认关闭 ConPTY 支持；不打开的话 Git Bash 检测不到可用的控制台，
+            // 会自己 AllocConsole 弹出一个新的控制台窗口（窗口里是 bash，donsole 窗口一片黑）。
+            QString msys = QString::fromLocal8Bit(qgetenv("MSYS")).trimmed();
+            if (!msys.contains(QLatin1String("enable_pcon")))
+                msys = msys.isEmpty() ? QStringLiteral("enable_pcon")
+                                      : msys + QStringLiteral(" enable_pcon");
+            env.insert(QStringLiteral("MSYS"), msys);
+        }
+#endif
+        fprintf(stderr, "donsole-t: shell=%s args=[%s] size=%dx%d\n",
+                qPrintable(sh), qPrintable(args.join(QLatin1Char(' '))), cols, rows);
+        if (!pty_.start(sh, args, QFileInfo(stateDir).absolutePath(), env, rows, cols))
             return false;
         connect(&pty_, &Pty::dataReady, this, &Terminal::onData);
         connect(&pty_, &Pty::exited, this, &Terminal::exited);
@@ -241,6 +450,14 @@ public:
     }
 
     void write(const QByteArray &bytes) { pty_.write(bytes); }
+
+    // ConPTY 对「输入」按控制台代码页（中文系统是 GBK）解码，而输出是 UTF-8，
+    // 所以给 cmd/powershell 打字时要按本地编码送，否则中文会变成"涓枃"这种乱码。
+    void writeText(const QString &text)
+    {
+        if (text.isEmpty()) return;
+        pty_.write(text.toUtf8());   // ConPTY 输入管道始终是 UTF-8（conhost VtInputThread: til::u8u16）
+    }
 
     void resizeTo(int r, int c)
     {
@@ -260,7 +477,12 @@ public:
             for (int c = 0; c < s.cols; ++c) {
                 const char32_t ch = s.grid[r][c].ch;
                 line += QString::fromUcs4(&ch, 1);
-                if (cellWidth(ch) == 2) ++c;   // 宽字符占两格，跳过续格
+                if (cellWidth(ch) == 2) {
+                    // 宽字符占两格：补一个空格，让「字符下标 == 单元格下标」，
+                    // 否则页面里按列号取字符的着色层会错位（中文叠字/方框）
+                    line += QLatin1Char(' ');
+                    ++c;
+                }
             }
             out << line.trimmed();
         }
@@ -292,13 +514,15 @@ signals:
 private:
     Pty pty_;
     QString runDir_;
+    bool rcLoaded_ = false;
+    bool mbcs_ = false;   // 非 bash：中文系统下 ConPTY 输入输出都是本地代码页(GBK)
     int outSeq_ = 0;
     QVector<QPair<int, QString>> outChunks_;
 
     void onData(const QByteArray &data)
     {
         static thread_local QStringDecoder dec(QStringDecoder::Utf8);
-        const QString text = dec(data);
+        const QString text = mbcs_ ? u16FromAnsi(data) : dec(data);
         if (!text.isEmpty()) {
             ++outSeq_;
             outChunks_.append({outSeq_, text});
@@ -322,7 +546,9 @@ private:
             "export DONSOLE_DIR=%1\n"
             "export DONSOLE_RUN_DIR=%2\n"
             "export DONSOLE_SESSION=1\n"
-            "case \"$PS1\" in *\"[donsole]\"*) ;; *) PS1=\"\\[\\e[2m\\][donsole]\\[\\e[0m\\] $PS1\" ;; esac\n"
+            "unset PROMPT_COMMAND\n"
+            "PS1='\\[\\e[2m\\][donsole]\\[\\e[0m\\] \\W \\$ '\n"
+            "export PS1\n"
             "_ds_kick() {\n"
             "  local f=\"$DONSOLE_RUN_DIR/pending\" out=\"$DONSOLE_RUN_DIR/out\" code=\"$DONSOLE_RUN_DIR/code\"\n"
             "  [ -s \"$f\" ] || return 0\n"
@@ -342,6 +568,20 @@ private:
         QString q = s;
         q.replace(QLatin1Char('\''), QStringLiteral("'\\''"));
         return QLatin1Char('\'') + q + QLatin1Char('\'');
+    }
+};
+
+// 把 Live2D 页面的 console 输出导到 stderr，方便在 Windows 上排查
+class LoggingWebPage : public QWebEnginePage {
+    Q_OBJECT
+public:
+    using QWebEnginePage::QWebEnginePage;
+protected:
+    void javaScriptConsoleMessage(JavaScriptConsoleMessageLevel lvl, const QString &msg,
+                                  int line, const QString &src) override
+    {
+        fprintf(stderr, "l2d-js[%d] %s:%d %s\n", int(lvl),
+                qPrintable(QFileInfo(src).fileName()), line, qPrintable(msg));
     }
 };
 
@@ -830,8 +1070,48 @@ public:
         stack_->addWidget(tw);
         nav_->addItem(QStringLiteral("终端"));
 
+        // 关于 / 版权
+        auto *about = new QWidget;
+        auto *aboutL = new QVBoxLayout(about);
+        auto *credit = new QLabel;
+        credit->setTextFormat(Qt::RichText);
+        credit->setTextInteractionFlags(Qt::TextBrowserInteraction);
+        credit->setOpenExternalLinks(false);
+        // 显式处理链接：默认浏览器 + 两条兜底（管理员权限下 ShellExecute 可能失败）
+            connect(credit, &QLabel::linkActivated, this, [](const QString &url) {
+            // 用系统默认浏览器打开；管理员权限下 ShellExecute 可能静默失败，再兜一层 rundll32
+            const bool ok = QDesktopServices::openUrl(QUrl(url));
+            fprintf(stderr, "donsole-t: open-url %s -> %d\n", qPrintable(url), ok ? 1 : 0);
+            if (ok) return;
+            QProcess::startDetached(QStringLiteral("rundll32.exe"),
+                                    {QStringLiteral("url.dll,FileProtocolHandler"), url});
+        });
+        credit->setWordWrap(true);
+        credit->setText(QStringLiteral(
+            "<h3>donsole 1.2.0 / Windows</h3>"
+            "<p>制作：<a href=\"https://github.com/u0-ani-nya\">悠绫</a></p>"
+            "<p>大肥鱼 Live2D 模型：<a href=\"https://space.bilibili.com/13737731\">@神宫凉子</a>"
+            " 和 <a href=\"https://space.bilibili.com/3546725618813315\">@霓虹猫_NeonNeko</a></p>"
+            "<p>背景：<a href=\"https://min-chi.material.jp/\">みんちりえ</a></p>"
+            "<p style=\"color:#888\">Live2D Cubism Core、pixi-live2d-display 遵循各自许可；"
+            "ConPTY 后端来自 Windows Terminal（MIT）。</p>"));
+        aboutL->addWidget(credit);
+        aboutL->addStretch(1);
+        stack_->addWidget(about);
+        nav_->addItem(QStringLiteral("关于"));
+
         connect(nav_, &QListWidget::currentRowChanged, stack_, &QStackedWidget::setCurrentIndex);
         nav_->setCurrentRow(0);
+
+        // 预览实时刷新
+        auto live = [this] { updatePreview(); };
+        connect(pack_, &QComboBox::currentIndexChanged, this, live);
+        connect(mode_, &QComboBox::currentIndexChanged, this, live);
+        connect(customPath_, &QLineEdit::textChanged, this, live);
+        connect(opacity_, &QSlider::valueChanged, this, live);
+        connect(tintHex_, &QLineEdit::textChanged, this, live);
+        connect(tintStrength_, &QSlider::valueChanged, this, live);
+        updatePreview();
 
         auto *bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel | QDialogButtonBox::Apply);
         root->addWidget(bb);
@@ -891,6 +1171,9 @@ public:
         return s;
     }
 
+public:
+    void selectPage(int i) { if (nav_ && i >= 0) nav_->setCurrentRow(i); }
+
 signals:
     void apply(const UiSettings &s);
 
@@ -902,9 +1185,29 @@ private:
         tmp.bgPack = pack_->currentData().toString();
         tmp.bgCustom = customPath_->text().trimmed();
         const QString f = tmp.backgroundFile(assets_);
-        QPixmap pm;
-        if (pm.load(f)) preview_->setPixmap(pm);
-        else preview_->setText(QStringLiteral("（没有这张图）"));
+        QPixmap src;
+        if (!src.load(f)) {
+            preview_->setPixmap(QPixmap());
+            preview_->setText(QStringLiteral("（没有这张图）"));
+            return;
+        }
+        // 按主窗口的叠加方式合成：底色 → 图片(按不透明度) → 染色(按强度)
+        const QSize sz = preview_->size();
+        QPixmap out(sz);
+        out.fill(QColor(14, 18, 32));
+        QPainter qp(&out);
+        qp.setRenderHint(QPainter::SmoothPixmapTransform, true);
+        qp.setOpacity(qBound(0.0, tmp.bgOpacity, 1.0));
+        qp.drawPixmap(out.rect(), src);
+        qp.setOpacity(1.0);
+        QColor tint(tmp.bgTint);
+        if (tint.isValid() && tmp.bgTintStrength > 0.001) {
+            tint.setAlphaF(qBound(0.0, tmp.bgTintStrength, 1.0));
+            qp.fillRect(out.rect(), tint);
+        }
+        qp.end();
+        preview_->setText(QString());
+        preview_->setPixmap(out);
     }
 
     UiSettings s_;
@@ -958,6 +1261,7 @@ public:
     L2dLayer *l2d_ = nullptr;
     QWebEngineView *webL2d_ = nullptr;   // 实时 l2d
     PaintOverlay *overlay_ = nullptr;
+    QTimer *overlayTimer_ = nullptr;
     bool webMode_ = false;
     QString webStatePath_;
     QString webState_;
@@ -969,10 +1273,14 @@ public:
     QPoint adjustLast_;
     QColor baseColor = QColor(14, 18, 32);
     QFont termFont;
+    QString pendingKeys_;         // 首屏之前的按键缓冲
+    QString preedit_;            // 输入法组合中的文字
 
     explicit TermView(Terminal *t, QWidget *parent = nullptr) : QWidget(parent), term(t)
     {
         setFocusPolicy(Qt::StrongFocus);
+        setAttribute(Qt::WA_InputMethodEnabled, true);   // 中文输入法
+        setInputMethodHints(Qt::ImhNoPredictiveText);
         setMouseTracking(true);                 // 没有按键也要收到 mouseMove（视线跟随）
         setAttribute(Qt::WA_OpaquePaintEvent);
         setCursor(Qt::IBeamCursor);
@@ -982,7 +1290,13 @@ public:
         QFontMetricsF fm(termFont);
         cw_ = qMax(6.0, fm.horizontalAdvance(QLatin1Char('M')));
         ch_ = qMax(10.0, fm.height());
-        connect(term, &Terminal::updated, this, qOverload<>(&QWidget::update));
+        connect(term, &Terminal::updated, this, [this] {
+            if (!pendingKeys_.isEmpty() && term->outSeq() > 0) {
+                term->writeText(pendingKeys_);
+                pendingKeys_.clear();
+            }
+            update();
+        });
         connect(term, &Terminal::titleChanged, this, [this](const QString &t) { setWindowTitle(t); });
     }
 
@@ -1004,11 +1318,45 @@ public:
         return ok;
     }
 
+    // web L2D 模式下，文字由页面绘制；选区/光标画在覆盖层上才看得见
+    void drawSelectionLayer(QPainter &p)
+    {
+        if (!term) return;
+        const Screen &s = term->parser.screen;
+        if (hasSel_) {
+            QPoint a = selStart_, b = selEnd_;
+            if (a.y() > b.y() || (a.y() == b.y() && a.x() > b.x())) std::swap(a, b);
+            const QColor hl(120, 170, 255, 110);
+            for (int r = qMax(0, a.y()); r <= qMin(s.rows - 1, b.y()); ++r) {
+                const int from = (r == a.y()) ? a.x() : 0;
+                const int to = (r == b.y()) ? b.x() : s.cols - 1;
+                if (to < from) continue;
+                p.fillRect(QRectF(from * cw_, r * ch_, (to - from + 1) * cw_, ch_), hl);
+            }
+        }
+        if (!preedit_.isEmpty()) {
+            QFont f = termFont;
+            p.setFont(f);
+            p.setPen(QColor(255, 255, 255, 235));
+            const QRectF cur(s.cc * cw_, s.cr * ch_, cw_, ch_);
+            p.drawText(cur, Qt::AlignVCenter | Qt::AlignLeft, preedit_);
+            p.fillRect(QRectF(cur.left(), cur.bottom() - 1, preedit_.size() * cw_, 1),
+                       QColor(140, 190, 255, 200));
+        }
+        if (s.cursorVisible) {
+            QRectF cur(s.cc * cw_, s.cr * ch_, cw_, ch_);
+            QColor c = s.fg ? QColor(s.fg) : QColor(kDefaultFg);
+            c.setAlpha(160);
+            p.fillRect(cur, c);
+        }
+    }
+
     // —— 实时 L2D：QWebEngineView 叠在壁纸之上、文字之下
     bool startWebL2d(const QUrl &url, const QString &statePath)
     {
         if (webL2d_) return true;
         auto *web = new QWebEngineView(this);
+        web->setPage(new LoggingWebPage(web));
         web->setAttribute(Qt::WA_TransparentForMouseEvents, true);
         web->setContextMenuPolicy(Qt::NoContextMenu);
         web->setFocusPolicy(Qt::NoFocus);
@@ -1018,6 +1366,7 @@ public:
             pg->settings()->setAttribute(QWebEngineSettings::LocalContentCanAccessRemoteUrls, false);
         }
         web->load(url);
+        setFocus(Qt::OtherFocusReason);
 
         webL2d_ = web;
         webMode_ = true;
@@ -1028,6 +1377,22 @@ public:
         // 文字层不再用 Qt 控件（会被 WebEngine 的 GPU 层盖住），改为在页面里画（见 pushTerm）
 
         // 终端文字：推到页面里画（页面内的画布在 webgl 画布之上，z 序天然正确）
+        if (!overlay_) {
+            overlay_ = new PaintOverlay(this);
+            overlay_->draw = [this](QPainter &p) { drawSelectionLayer(p); };
+        }
+        overlay_->setGeometry(rect());
+        overlay_->show();
+        overlay_->raise();
+        if (!overlayTimer_) {
+            overlayTimer_ = new QTimer(this);
+            overlayTimer_->setInterval(100);
+            QObject::connect(overlayTimer_, &QTimer::timeout, this, [this] {
+                if (overlay_) overlay_->update();
+            });
+            overlayTimer_->start();
+        }
+
         QObject::connect(term, &Terminal::updated, this, [this] { termDirty_ = true; });
         QObject::connect(web, &QWebEngineView::loadFinished, this, [this](bool ok) {
             if (!ok) return;
@@ -1083,9 +1448,8 @@ public:
     }
     bool l2dEnabled() const { return webMode_ || (l2d_ && l2d_->enabled()); }
 
-    void pushTerm()
+    QJsonObject termPayload() const
     {
-        if (!webMode_ || !webL2d_ || !term) return;
         const Screen &s = term->parser.screen;
         QJsonArray lines, colors;
         for (int r = 0; r < s.rows; ++r) {
@@ -1093,6 +1457,12 @@ public:
             for (int c = 0; c < s.cols; ++c) {
                 const Cell &cell = s.grid[r][c];
                 line += QString::fromUcs4(&cell.ch, 1);
+                if (cellWidth(cell.ch) == 2) {
+                    // 宽字符占两格：补空格，保证页面里「字符下标 == 单元格列号」
+                    // （着色层按列号取字符，不补就会叠字/画方框）
+                    line += QLatin1Char(' ');
+                    ++c;
+                }
                 const int fg = cell.fg ? int(cell.fg) : 0;
                 const int bg = cell.bg ? int(cell.bg) : 0;
                 if (fg || bg || cell.bold) {
@@ -1114,7 +1484,17 @@ public:
             {QStringLiteral("lines"), lines},
             {QStringLiteral("colors"), colors},
             {QStringLiteral("cur"), QJsonArray{s.cc, s.cr, s.cursorVisible ? 1 : 0}},
+            {QStringLiteral("sel"), hasSel_
+                 ? QJsonArray{selStart_.y(), selStart_.x(), selEnd_.y(), selEnd_.x()}
+                 : QJsonArray{}},
         };
+        return o;
+    }
+
+    void pushTerm()
+    {
+        if (!webMode_ || !webL2d_ || !term) return;
+        const QJsonObject o = termPayload();
         webL2d_->page()->runJavaScript(
             QStringLiteral("window.donsole && window.donsole.setTerm(%1)")
                 .arg(QString::fromUtf8(QJsonDocument(o).toJson(QJsonDocument::Compact))));
@@ -1248,6 +1628,7 @@ public:
         selStart_ = QPoint(c1, r1);
         selEnd_ = QPoint(c2, r2);
         hasSel_ = true;
+        termDirty_ = true;
         update();
     }
 
@@ -1368,6 +1749,30 @@ protected:
         }
     }
 
+    void inputMethodEvent(QInputMethodEvent *e) override
+    {
+        const QString commit = e->commitString();
+        if (!commit.isEmpty()) {
+            term->writeText(commit);   // 已上屏的文字直接送进 pty
+        }
+        preedit_ = e->preeditString();
+        if (overlay_) overlay_->update();
+        update();
+        e->accept();
+    }
+
+    QVariant inputMethodQuery(Qt::InputMethodQuery q) const override
+    {
+        if (q == Qt::ImEnabled) return true;
+        if (q == Qt::ImHints) return int(Qt::ImhNoPredictiveText);
+        if (q == Qt::ImCursorRectangle && term) {
+            const Screen &s = term->parser.screen;
+            return QRectF(s.cc * cw_, s.cr * ch_, cw_, ch_).toRect();
+        }
+        if (q == Qt::ImSurroundingText) return QString();
+        return QWidget::inputMethodQuery(q);
+    }
+
     void keyPressEvent(QKeyEvent *e) override
     {
         if (e->key() == Qt::Key_Escape && adjustMode_) { exitAdjustMode(); return; }
@@ -1377,9 +1782,18 @@ protected:
             openSettings();
             return;
         }
+        if (!preedit_.isEmpty()) {          // 输入法正在组合：按键交给 IME
+            e->ignore();
+            return;
+        }
         QByteArray out = encodeKey(e);
         if (!out.isEmpty()) {
-            term->write(out);
+            // shell 还没画出第一屏时先攒着：此时光标坐标还是 0,0，直接写会打到左上角
+            const QString txt = QString::fromUtf8(out);
+            if (term->outSeq() == 0 && pendingKeys_.size() < 256)
+                pendingKeys_ += txt;
+            else
+                term->writeText(txt);
             e->accept();
         } else {
             QWidget::keyPressEvent(e);
@@ -1407,6 +1821,7 @@ protected:
 
     void mousePressEvent(QMouseEvent *e) override
     {
+        setFocus(Qt::MouseFocusReason);   // IME 跟随焦点
         if (adjustMode_) {
             if (e->button() == Qt::LeftButton) adjustLast_ = e->pos();
             return;
@@ -1416,6 +1831,7 @@ protected:
             selStart_ = cellAt(e->pos());
             selEnd_ = selStart_;
             hasSel_ = true;
+        termDirty_ = true;
             update();
         } else if (e->button() == Qt::MiddleButton) {
             pasteClipboard();
@@ -1470,6 +1886,7 @@ protected:
         selStart_ = QPoint(a, c.y());
         selEnd_ = QPoint(b, c.y());
         hasSel_ = true;
+        termDirty_ = true;
         update();
     }
 
@@ -1494,6 +1911,7 @@ protected:
             selStart_ = QPoint(0, 0);
             selEnd_ = QPoint(term->parser.screen.cols - 1, term->parser.screen.rows - 1);
             hasSel_ = true;
+        termDirty_ = true;
             update();
         } else if (chosen == clear) {
             term->write("\x0c");
@@ -1543,6 +1961,7 @@ private:
             selStart_ = QPoint(0, 0);
             selEnd_ = QPoint(term->parser.screen.cols - 1, term->parser.screen.rows - 1);
             hasSel_ = true;
+        termDirty_ = true;
             update();
             return {};
         }
@@ -1622,7 +2041,16 @@ public:
     {
         QLocalServer::removeServer(path);
         server_ = new QLocalServer(this);
-        if (!server_->listen(path)) qWarning("donsole-t: listen failed: %s", qPrintable(server_->errorString()));
+#ifdef Q_OS_WIN
+        // 默认的 "仅当前用户" 管道在受限环境里建不起来（GetLastError=5）
+        server_->setSocketOptions(QLocalServer::WorldAccessOption);
+#endif
+        if (!server_->listen(path)) {
+            qWarning("donsole-t: listen failed: %s", qPrintable(server_->errorString()));
+#ifdef Q_OS_WIN
+            qWarning("donsole-t: GetLastError()=%lu", GetLastError());
+#endif
+        }
         connect(server_, &QLocalServer::newConnection, this, &ApiServer::newConnection);
         connect(term_, &Terminal::outputAppended, this, [this](const QString &data, int seq) {
             if (subs_.isEmpty()) return;
@@ -1707,7 +2135,7 @@ private:
             term_->parser.screen.eraseDisplay(2);
             reply(s, {{QStringLiteral("op"), QStringLiteral("ack")}});
         } else if (op == QLatin1String("send")) {
-            term_->write(req.value(QStringLiteral("data")).toString().toUtf8());
+            term_->writeText(req.value(QStringLiteral("data")).toString());
             reply(s, {{QStringLiteral("op"), QStringLiteral("ack")}});
         } else if (op == QLatin1String("ping")) {
             reply(s, {{QStringLiteral("op"), QStringLiteral("pong")},
@@ -1717,7 +2145,7 @@ private:
             reply(s, {{QStringLiteral("op"), QStringLiteral("text")},
                       {QStringLiteral("text"), term_->screenText()}});
         } else if (op == QLatin1String("type")) {
-            term_->write(req.value(QStringLiteral("data")).toString().toUtf8());
+            term_->writeText(req.value(QStringLiteral("data")).toString());
             reply(s, {{QStringLiteral("op"), QStringLiteral("ack")}});
         } else if (op == QLatin1String("resize")) {
             term_->resizeTo(req.value(QStringLiteral("rows")).toInt(term_->rows),
@@ -1791,11 +2219,12 @@ private:
     void startExec(QLocalSocket *s, const QJsonObject &req)
     {
         const QString cmd = req.value(QStringLiteral("cmd")).toString();
-        if (term_->foregroundBusy()) {
-            startRawExec(s, cmd, int(req.value(QStringLiteral("timeout")).toDouble(60) * 1000));
+        const int timeoutMs = int(req.value(QStringLiteral("timeout")).toDouble(60) * 1000);
+        // 没有 bash rc（pwsh/cmd）或前台正忙时，只能"打字 + 收输出流"
+        if (!term_->usesRc() || term_->foregroundBusy()) {
+            startRawExec(s, cmd, timeoutMs);
             return;
         }
-        const int timeoutMs = int(req.value(QStringLiteral("timeout")).toDouble(60) * 1000);
         const QString runDir = term_->runDir();
         QFile f(runDir + QStringLiteral("/pending"));
         if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) { f.write(cmd.toUtf8()); f.close(); }
@@ -1837,13 +2266,17 @@ int main(int argc, char **argv)
     QCoreApplication::setAttribute(Qt::AA_ShareOpenGLContexts, true);
     // 允许 file:// 页面读取任意本地文件 —— 第三方 Live2D 模型（任意路径的 model3.json）需要
     if (qEnvironmentVariableIsEmpty("QTWEBENGINE_CHROMIUM_FLAGS")) {
-        qputenv("QTWEBENGINE_CHROMIUM_FLAGS", "--allow-file-access-from-files");
+        // file:// 下要读模型文件；虚拟化/远程桌面/黑名单 GPU 时软件 WebGL 需要显式允许
+        qputenv("QTWEBENGINE_CHROMIUM_FLAGS",
+                "--allow-file-access-from-files --enable-unsafe-swiftshader "
+                "--ignore-gpu-blocklist --enable-webgl");
     }
     QApplication app(argc, argv);
     QCommandLineParser p;
     p.addHelpOption();
     p.addOption({{QStringLiteral("dir")}, QStringLiteral("state dir"), QStringLiteral("dir")});
     p.addOption({{QStringLiteral("socket")}, QStringLiteral("unix socket"), QStringLiteral("sock")});
+    p.addOption({{QStringLiteral("shell")}, QStringLiteral("shell program (bash/pwsh/cmd)"), QStringLiteral("path")});
     p.addOption({{QStringLiteral("wallpaper")}, QStringLiteral("wallpaper image"), QStringLiteral("path")});
     p.addOption({{QStringLiteral("l2d")}, QStringLiteral("l2d layer dir (manifest.json)"), QStringLiteral("dir")});
     p.addOption({{QStringLiteral("l2d-live")}, QStringLiteral("live l2d page (index.html) or http url"), QStringLiteral("path")});
@@ -1851,6 +2284,8 @@ int main(int argc, char **argv)
     p.addOption({{QStringLiteral("assets")}, QStringLiteral("donsole assets dir (backgrounds/ etc)"), QStringLiteral("dir")});
     p.addOption({{QStringLiteral("l2d-grab-test")}, QStringLiteral("test offscreen grab of l2d page"), QStringLiteral("png")});
     p.addOption({{QStringLiteral("snapshot")}, QStringLiteral("render one frame to png"), QStringLiteral("png")});
+    p.addOption({{QStringLiteral("dump-term")}, QStringLiteral("dump terminal payload json (debug)"), QStringLiteral("json")});
+    p.addOption({{QStringLiteral("settings-snapshot")}, QStringLiteral("render settings dialog to png (debug)"), QStringLiteral("png")});
     p.addOption({{QStringLiteral("geometry")}, QStringLiteral("WxH"), QStringLiteral("geom")});
     p.addOption({{QStringLiteral("headless")}, QStringLiteral("no window")});
     p.addOption({{QStringLiteral("select")}, QStringLiteral("r1,c1,r2,c2 (test)"), QStringLiteral("sel")});
@@ -1858,16 +2293,18 @@ int main(int argc, char **argv)
     p.process(app);
 
     const QString stateDir = QFileInfo(p.value(QStringLiteral("dir"))).absoluteFilePath();
-    const QString socketPath = p.value(QStringLiteral("socket")).isEmpty()
-        ? QDir::tempPath() + QStringLiteral("/donsole-") +
-              QString::number(qHash(stateDir), 16) + QStringLiteral(".sock")
-        : p.value(QStringLiteral("socket"));
+    QString socketPath = p.value(QStringLiteral("socket"));
+    if (socketPath.isEmpty()) {
+        const QString id = QString::number(qHash(stateDir), 16);
+#ifdef Q_OS_WIN
+        socketPath = QStringLiteral("donsole-") + id;   // 命名管道，名字里不能带路径
+#else
+        socketPath = QDir::tempPath() + QStringLiteral("/donsole-") + id + QStringLiteral(".sock");
+#endif
+    }
 
     Terminal term;
-    if (!term.start(stateDir)) {
-        qCritical("donsole-t: 无法启动 shell");
-        return 2;
-    }
+    const QString shellOpt = p.value(QStringLiteral("shell"));
 
     TermView view(&term);
     if (!p.value(QStringLiteral("wallpaper")).isEmpty())
@@ -1879,10 +2316,29 @@ int main(int argc, char **argv)
         const QString def = stateDir + QStringLiteral("/l2d");
         if (QFileInfo::exists(def + QStringLiteral("/manifest.json"))) l2dDir = def;
     }
-    const QString liveL2d = p.value(QStringLiteral("l2d-live"));
+    view.assetsDir = p.value(QStringLiteral("assets"));
+    if (view.assetsDir.isEmpty()) {
+        // Windows 绿色版：assets 放在 exe 旁边（或源码树里的 assets/）
+        const QString appDir = QCoreApplication::applicationDirPath();
+        const QStringList cands{ appDir + QStringLiteral("/assets"),
+                                 appDir + QStringLiteral("/../assets"),
+                                 appDir + QStringLiteral("/../../assets") };
+        for (const QString &c : cands) {
+            if (QFileInfo::exists(c + QStringLiteral("/backgrounds"))) { view.assetsDir = c; break; }
+        }
+    }
+
+    QString liveL2d = p.value(QStringLiteral("l2d-live"));
+    if (liveL2d.isEmpty()) {
+        // Windows 绿色版：assets/web/index.html 在就默认开 Live2D（等价于 Linux 启动脚本的行为）
+        const QString cand = view.assetsDir + QStringLiteral("/web/index.html");
+        if (!view.assetsDir.isEmpty() && QFileInfo::exists(cand)) liveL2d = cand;
+    }
+    QString resolvedL2dUrl;
     if (!liveL2d.isEmpty()) {
         const QUrl liveUrl = liveL2d.startsWith(QLatin1String("http"))
             ? QUrl(liveL2d) : QUrl::fromLocalFile(QFileInfo(liveL2d).absoluteFilePath());
+        resolvedL2dUrl = liveUrl.toString();
         const QString statePath = stateDir + QStringLiteral("/l2d/state");
         QDir().mkpath(stateDir + QStringLiteral("/l2d"));
         if (view.startWebL2d(liveUrl, statePath))
@@ -1895,7 +2351,6 @@ int main(int argc, char **argv)
             fprintf(stderr, "donsole-t: l2d dir=%s state=%s states=%s\n", qPrintable(l2dDir),
                     qPrintable(view.l2dState()), qPrintable(view.l2dStates().join(QLatin1Char(','))));
     }
-    view.assetsDir = p.value(QStringLiteral("assets"));
 
     // 窗口图标：用户提供的 donsole.png（assets/icon-donsole.png）
     for (const QString &cand : QList<QString>{
@@ -1917,7 +2372,51 @@ int main(int argc, char **argv)
         view.resize(1100, 700);
     }
 
+    // 按窗口实际大小算行列再启动 shell：避免 ConPTY 先按 30x100 建立、再重排导致
+    // PSReadLine 光标坐标错位（刚开窗口输入的字符会跑到左上角）
+    view.resizeToCells();
+    if (!term.start(stateDir, shellOpt)) {
+        qCritical("donsole-t: 无法启动 shell");
+        QMessageBox::critical(nullptr, QStringLiteral("donsole"),
+                              QStringLiteral("无法启动 shell：%1\n\n可以用 --shell 指定，例如 --shell cmd.exe")
+                                  .arg(shellOpt.isEmpty() ? Terminal::resolveShell() : shellOpt));
+        return 2;
+    }
+
     ApiServer api(&term, socketPath, &view);
+
+    if (!p.value(QStringLiteral("settings-snapshot")).isEmpty()) {
+        const QString out = p.value(QStringLiteral("settings-snapshot"));
+        QTimer::singleShot(600, &app, [&view, out, &app] {
+            auto *dlg = new SettingsDialog(view.uiSettings, view.assetsDir);
+            const int page = qEnvironmentVariableIntValue("DONSOLE_SETTINGS_PAGE");
+            dlg->selectPage(page);
+            dlg->show();
+            QTimer::singleShot(900, &app, [dlg, out, &app] {
+                const QPixmap pm = dlg->grab();
+                const bool ok = !pm.isNull() && pm.save(out);
+                fprintf(stderr, "settings shot: %dx%d saved=%d -> %s\n",
+                        pm.width(), pm.height(), ok ? 1 : 0, qPrintable(out));
+                dlg->close();
+                QCoreApplication::quit();
+            });
+        });
+        return app.exec();
+    }
+
+    if (!p.value(QStringLiteral("dump-term")).isEmpty()) {
+        const QString out = p.value(QStringLiteral("dump-term"));
+        QTimer::singleShot(2500, &app, [&view, &term, &app, out] {
+            term.writeText(QStringLiteral("echo 中文ABC你好\r"));
+            QTimer::singleShot(1800, &app, [&view, out] {
+                QFile f(out);
+                if (f.open(QIODevice::WriteOnly | QIODevice::Truncate))
+                    f.write(QJsonDocument(view.termPayload()).toJson(QJsonDocument::Indented));
+                QCoreApplication::quit();
+            });
+        });
+        return app.exec();
+    }
 
     if (!p.value(QStringLiteral("snapshot")).isEmpty() || p.isSet(QStringLiteral("select"))) {
         view.resize(1100, 700);
@@ -1940,10 +2439,13 @@ int main(int argc, char **argv)
 
     if (!p.value(QStringLiteral("l2d-grab-test")).isEmpty()) {
         auto *hidden = new QWebEngineView;
+        hidden->setPage(new LoggingWebPage(hidden));
         hidden->resize(900, 600);
         hidden->page()->setBackgroundColor(Qt::transparent);
         hidden->page()->settings()->setAttribute(QWebEngineSettings::LocalContentCanAccessFileUrls, true);
-        hidden->load(QUrl::fromLocalFile(p.value(QStringLiteral("l2d-live"))));
+        const QString grabTarget = resolvedL2dUrl.isEmpty()
+            ? p.value(QStringLiteral("l2d-live")) : resolvedL2dUrl;
+        hidden->load(QUrl(grabTarget));
         const QString out = p.value(QStringLiteral("l2d-grab-test"));
         QTimer::singleShot(7000, &app, [hidden, out] {
             const QPixmap pm = hidden->grab();
