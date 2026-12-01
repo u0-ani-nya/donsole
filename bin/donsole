@@ -14,7 +14,7 @@
 
 set -uo pipefail
 
-VERSION="0.2.0"
+VERSION="1.2.0"
 
 # --------------------------------------------------------------------------
 # 基础工具
@@ -1250,8 +1250,13 @@ cmd_shell() {
   fi
   local bin
   if bin=$(gui_binary); then
+    local liveargs=()
+    if [[ -f "$(asset_dir)/web/index.html" ]]; then
+      liveargs=(--l2d-live "$(asset_dir)/web/index.html")
+    fi
     printf '  打开 donsole-t 窗口…\n'
-    exec "$bin" --dir "$D" --socket "$sp" --wallpaper "$(asset_dir)/wallpaper-2560x1600.jpg"
+    exec "$bin" --dir "$D" --socket "$sp" --assets "$(asset_dir)" \
+         --wallpaper "$(asset_dir)/wallpaper-2560x1600.jpg" "${liveargs[@]}"
   fi
   printf '  没有编译好的 donsole-t，用内置文本终端\n'
   start_server || die "会话启动失败，看 $D/shell/server.log"
@@ -1357,7 +1362,11 @@ cmd_run() {
     return 2
   fi
   _ev log out "agent \$ $(san "$cmd")"
+  l2d_auto working
   daemon exec --timeout "$timeout" --dir "$D" --sock "$(socket_path)" --cmd "$cmd"
+  local rc=$?
+  l2d_auto idle
+  return $rc
 }
 
 asset_dir() { printf '%s/assets' "$(cd "$(self_dir)/.." && pwd)"; }
@@ -1401,6 +1410,91 @@ cmd_doctor() {
 # 帮助
 # --------------------------------------------------------------------------
 
+# —— L2D：按 agent 状态自动切换（DONSOLE_L2D_AUTO=0 可关；只覆盖 idle/thinking 这两个中性状态）
+l2d_auto() {
+  local want="$1"
+  [[ "${DONSOLE_L2D_AUTO:-1}" == "0" ]] && return 0
+  [[ -f "$D/l2d/manifest.json" ]] || return 0
+  python3 - "$D/l2d/manifest.json" "$D/l2d/state" "$want" <<'PYAUTO'
+import json, os, sys
+mf, sf, want = sys.argv[1:4]
+try:
+    d = json.load(open(mf))
+except Exception:
+    sys.exit(0)
+states = d.get("states") or {}
+if want not in states:
+    sys.exit(0)
+cur = ""
+if os.path.exists(sf):
+    try: cur = open(sf).read().strip()
+    except Exception: cur = ""
+if want != "done" and cur and cur not in ("idle", "thinking", "working"):
+    sys.exit(0)          # 用户手动切到了别的状态，不抢（done 例外：随时可以庆祝）
+if cur == want:
+    sys.exit(0)
+os.makedirs(os.path.dirname(sf) or ".", exist_ok=True)
+open(sf, "w").write(want + "\n")
+PYAUTO
+}
+
+cmd_l2d() {
+  local state="" list=0
+  while (( $# )); do
+    case "$1" in
+      --list|-l) list=1 ;;
+      --help|-h) printf '  donsole l2d [状态名] | donsole l2d --list\n'; return 0 ;;
+      *) state="$1" ;;
+    esac
+    shift
+  done
+  local mf="$D/l2d/manifest.json"
+  local live_dir; live_dir="$(asset_dir)/web/index.html"
+  if [[ ! -f "$mf" && ! -f "$live_dir" ]]; then
+    die "没有 L2D 素材：既没有 $mf，也没有 $(asset_dir)/web/index.html"
+  fi
+  # 实时渲染模式：只有状态文件，没有 manifest 帧表
+  if [[ ! -f "$mf" ]]; then
+    if [[ -z "$state" || "$state" == --* ]]; then
+      printf '  实时 L2D：idle / working / thinking / done\n'
+      printf '  当前: %s\n' "$(cat "$D/l2d/state" 2>/dev/null || echo idle)"
+      return 0
+    fi
+    mkdir -p "$D/l2d"
+    printf '%s\n' "$state" > "$D/l2d/state"
+    printf '  l2d → %s\n' "$state"
+    return 0
+  fi
+  if (( list )) || [[ -z "$state" ]]; then
+    python3 - "$mf" "$D/l2d/state" <<'PYL2D'
+import json, os, sys
+mf, sf = sys.argv[1], sys.argv[2]
+d = json.load(open(mf))
+sts = list(d.get("states", {}).keys())
+cur = ""
+if os.path.exists(sf):
+    cur = open(sf).read().strip()
+cur = cur or d.get("default", "")
+print("  当前:", cur or "(未设置)")
+print("  可用:", ", ".join(sts) if sts else "(空)")
+PYL2D
+    return 0
+  fi
+  python3 - "$mf" "$D/l2d/state" "$state" <<'PYL2D'
+import json, os, sys
+mf, sf, want = sys.argv[1], sys.argv[2], sys.argv[3]
+d = json.load(open(mf))
+sts = d.get("states", {})
+LIVE = ("idle", "working", "thinking", "done")
+if want not in sts and want not in LIVE:
+    print("donsole: 未知状态 %s；可用: %s" % (want, ", ".join(sts)), file=sys.stderr)
+    sys.exit(2)
+os.makedirs(os.path.dirname(sf) or ".", exist_ok=True)
+open(sf, "w").write(want + "\n")
+print("  l2d →", want)
+PYL2D
+}
+
 cmd_help() {
   cat <<'EOF' 2>/dev/null
 donsole — deepseek-harness-console
@@ -1441,6 +1535,7 @@ donsole — deepseek-harness-console
   donsole run '<命令>' [--timeout 秒] 在这个终端会话里执行（用户看得见），
                                      返回它的输出和退出码；--bg 只输入不等结果
   donsole look [-n 60]               抓会话当前屏幕（含回滚）
+  donsole l2d [状态名]               切换 Live2D 图层状态（--list 看可用状态）
   donsole type --cmd '文本\n'        直接往会话里打字（\n \x7f \e[A 转义有效）
   donsole output [--since N] [--raw] 读原始输出流（seq 之后的部分）
   donsole stream [--since N] [-t 秒] 持续订阅输出流
@@ -1525,6 +1620,7 @@ main() {
     open)       init_env; cmd_open ;;
     attach|at)  init_env; cmd_attach ;;
     look|ls)    init_env; cmd_look "$@" ;;
+    l2d)        init_env; cmd_l2d "$@" ;;
     type|key)   init_env; cmd_type "$@" ;;
     info)       init_env; cmd_info ;;
     output|out) init_env; cmd_output "$@" ;;

@@ -1,11 +1,19 @@
 {
   "name": "dsh-donsole",
-  "version": "0.1.0",
+  "version": "1.2.0",
   "private": false,
   "type": "module",
   "description": "A shared terminal for the human and the agent: the DeepSeek Harness agent can type into, read, and drive the same pty the user is looking at, including ssh/vim sessions.",
   "license": "MIT",
-  "keywords": ["deepseek-harness", "dsh", "plugin", "terminal", "pty", "ssh", "agent"],
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "plugin",
+    "terminal",
+    "pty",
+    "ssh",
+    "agent"
+  ],
   "exports": {
     ".": "./index.js",
     "./locale/*.json": "./locale/*.json",
@@ -22,9 +30,12 @@
     "install.sh",
     "locale/*.json",
     "docs",
-    "icon.svg"
+    "icon.svg",
+    "assets"
   ],
   "dsh": {
-    "bundle": { "patch": "./cordis.patch.yml" }
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
   }
 }

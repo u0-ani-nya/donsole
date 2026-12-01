@@ -1,106 +1,226 @@
-# donsole — 人和 agent 共用的终端
+# donsole — deepseek-harness-console
 
-> **本项目完全由 DeepSeek Harness 编写。**
->
-> 从第一行 bash 到 Qt6 终端窗口、socket 协议、测试和文档，全部是在与用户的对话里，
-> 由 DeepSeek Harness 的 agent 写出来并验证的。人只负责提需求、看效果、指出哪里不对。
->
-> 目的很直接：**用户照常在自己熟悉的 CLI 里干活时，DeepSeek 这样的 LLM 能顺手把活干了**——
-> 在同一个终端里跑命令、看输出、盯着进度；需要钻到服务器里时，直接在用户开着的
-> `ssh` 会话里操作，不用另起一套环境。
+**你和 agent 共用同一个终端里的小工位。**
 
-<p align="center"><code>你敲 <b>ls</b> · agent 敲 <b>pytest</b> · 同一块屏幕 · 同一个 pty</code></p>
+`donsole` 是一个**独立程序**（Qt 窗口 + Python 守护进程 + 内置终端模拟器 + 客户端），
+**不依赖 screen / tmux / Konsole**：
 
-## 它解决什么
+- 它自己持有 pty、自己维护屏幕网格，你看到的每一行都是它渲染的；
+- 背景图也是它画的（真彩色 48;2 马赛克），所以在 GNOME Terminal、XFCE、iTerm2、
+  Windows Terminal、SSH 里都**长得一样**；
+- 对外是一个 **Unix socket API**：agent 可以执行命令、拿输出、抓屏幕、注入按键、改尺寸；
+- 你在终端里 `donsole` 进去，agent 在同一个会话里跑命令，两边看到的是同一块屏幕。
 
-普通 agent 干活是这样的：它在一个你看不见的 shell 里跑命令，跑完把输出贴给你。
-你要么信任它，要么自己重跑一遍。而 SSH 场景更糟：agent 根本进不去你那个已经登录的会话，
-只能另开连接、另配密钥。
-
-`donsole` 换了一个前提：**终端只有一个，人和 agent 都往里敲。**
-
-- 你敲的命令它看得见（`donsole look` / `donsole output`）。
-- 它敲的命令你看得见，而且能随时接管。
-- 你 `ssh` 进服务器之后，它能把命令直接打进这个 ssh 会话——就像坐在你旁边。
-- 高权限操作（`sudo`、装包、删数据）默认走这里：你看着它执行，密码你自己输。
-
-## 架构
-
-```
-你 ── 键盘 ──► 窗口/客户端 ──┐                          ┌── bash（pty，守护进程持有）
-                             ├── Unix socket（JSON）── 守护进程 ──┤
-agent ── CLI / 任意客户端 ───┘   屏幕网格 / 输出流 / 注入          └── 你的命令（含 ssh）
+```bash
+donsole            # 进入共享会话（没有就自动起守护进程）
+donsole run 'pytest -q'    # agent 用：在同一个会话里执行，返回输出和退出码
+donsole look       # agent 用：抓当前屏幕
+donsole doctor     # 环境检查
 ```
 
-- 守护进程：`bin/donsole-d.py serve`，持有 pty，维护屏幕网格和**原始输出流**（带 seq），
-  在 `/tmp/donsole-<hash>.sock`（0600）上提供 API。
-- 客户端：`bin/donsole-d.py attach`（文本，真彩色）或 `build/donsole-t`（Qt6 原生窗口）。
-- 原生窗口自己画壁纸（QPixmap 全分辨率）+ 文字，支持鼠标选中、双击选词、右键菜单、
-  `Ctrl+Shift+C/V/A`。参考了 Konsole 的 `ColorSchemeWallpaper::draw()` 的做法。
+## 更新日志
 
-## API（逐行 JSON）
+### 1.2.0 (Linux)
 
-| 类别 | op |
+- **实时 Live2D 立绘**：`donsole-t` 内嵌 QtWebEngine 渲染「大肥鱼」，运行时不依赖 Node
+  - 三层结构：背景（壁纸 + 染色）→ 立绘 → 终端文字（页面内 canvas，永远压在立绘上）
+  - 状态驱动：`idle` 盯鼠标 / `working` 低头扫读 / `thinking` 抬眼 + 歪头 / `done` 脸红举手
+  - 接口：`donsole l2d <状态>`、socket `{"op":"l2d","state":...}`、调试 `{"op":"l2d-debug"}`
+- **设置界面**（右键 → 设置… / `Ctrl+,`）：背景包与时段、背景不透明度与染色、文字颜色（调色板 + HEX）、文字玻璃底、立绘开关/模型/大小/垂直位置
+- **拖动调节模式**（`Ctrl+Shift+L` 或设置里的按钮）：左键拖动、滚轮缩放、双击/Esc 保存
+- **随包素材**：大肥鱼 Live2D 模型 + 三套背景（文化系の部室 / 一人部屋２ / 一人部屋３，各含日中/夕方/夜开灯/夜关灯）
+- **窗口图标**：换成 donsole.png
+- 修：启动时 L2D 状态丢失、文字层偶发不渲染、调背景不透明度会重置立绘、鼻子上的多余黑块（改贴图）
+
+
+## 原生窗口：donsole-t（C++/Qt6）
+
+文本客户端把背景画成马赛克，格子只有 100×40，必然是糊的。真正的清晰版是
+`donsole-t`：一个 Qt6 终端窗口，**像 Konsole 一样用 QPainter 把壁纸当 QPixmap 画在
+文字层下面**（全分辨率，按窗口裁剪缩放），文字只是画在上面。
+
+```bash
+./build.sh                       # 需要 Qt6 + cmake
+./build/donsole-t --dir ~/proj/.donsole --wallpaper assets/wallpaper-2560x1600.jpg
+donsole                          # 已构建时自动用它开窗口
+```
+
+它内置同一个 socket API，所以 `donsole run` / `donsole look` 对窗口会话同样有效。
+
+### 交互
+
+| 操作 | 效果 |
 |---|---|
-| 查 | `info`（含 `busy`）、`screen`/`dump`、`output {since}`、`ping` |
-| 改 | `type`/`send`、`resize`、`clear`、`exec {cmd,timeout}` |
-| 订阅 | `subscribe` → 持续推 `output` 帧、`unsubscribe` |
-| 删 | `stop` |
+| 左键拖动 | 选中文本（半透明高亮，跨行） |
+| 双击 | 选一整段词（字母/数字/`_ - . / :`） |
+| `Ctrl+Shift+C` / 右键 → 复制 | 复制选中内容（行尾空格自动去掉） |
+| `Ctrl+Shift+V` / 右键 → 粘贴 / 中键 | 粘贴，`\n` 自动转成回车 |
+| `Ctrl+Shift+A` / 右键 → 全选 | 全选屏幕 |
+| 右键 → 清屏 | 发 `Ctrl-L` |
 
-`exec` 有两种模式：bash 提示符下走 `bind -x`（F5）拿精确输出和退出码；前台是
-ssh/vim 时把命令打进去，从输出流收结果（退出码未知）。任何 op 出错只回 `error` 帧，
-不会带走服务端。
+选中和复制是窗口自己处理的，走系统剪贴板，和浏览器/编辑器互通。
 
-## 安装
+### 参考的开源实现（已核对源码）
 
-作为 DSH 插件（自动注册技能）：
+| 来源 | 位置 | 做法 |
+|---|---|---|
+| Konsole | `src/colorscheme/ColorSchemeWallpaper.cpp` `draw()` | 先按 `bgColorOpacity` 铺背景色，再 `setOpacity(_opacity)`，最后 `drawPixmap(rect, *_picture, srcRect)` |
+| Konsole | 同上 `ScaledRect()` / `RatioMode()` | `Crop` → `Qt::KeepAspectRatioByExpanding`，按 anchor 计算源矩形 |
+| Konsole | `src/terminalDisplay/TerminalPainter.cpp:620` `drawBackground()` | 有壁纸就交给 wallpaper 画，否则填背景色 |
+| Konsole | `src/colorscheme/ColorScheme.cpp:456` | 配置键 `Wallpaper` / `FillStyle` / `Anchor` / `WallpaperOpacity` / `WallpaperFlipType` |
+| VTE | `src/vtegtk.cc:5617`、`src/vte.cc:2367` | 只有 `set_background_alpha`，**没有背景图 API** |
+| GNOME Terminal | `src/` 全局检索 `background_image` | 无结果——它本身不提供背景图 |
 
-```bash
-dsh plugin install <repo 目录或 npm 包>
+链接：<https://github.com/KDE/konsole/blob/master/src/colorscheme/ColorSchemeWallpaper.cpp>、
+<https://github.com/KDE/konsole/blob/master/src/terminalDisplay/TerminalPainter.cpp>、
+<https://github.com/GNOME/vte/blob/master/src/vtegtk.cc>。
+仓库已浅克隆在 `refs/`（konsole / gnome-terminal / vte）便于对照。
+
+### 平台
+
+| 平台 | 状态 | 说明 |
+|---|---|---|
+| Linux | ✅ 已编译运行 | forkpty + pty.h |
+| macOS | 🟡 源码就绪 | `<util.h>` 的 forkpty；`brew install qt cmake` 自编译 |
+| Windows | 🟡 源码就绪（未实测） | `src/main.cpp` 里 `#ifdef Q_OS_WIN` 用 ConPTY（Win10 1809+），MSVC + Qt6 编译 |
+
+## 它是怎么工作的
+
+```
+你 ── 键盘 ──► 客户端 ──┐                        ┌── bash (pty)
+                        ├── Unix socket ── 守护 ──┤
+agent ── CLI/socket ────┘     屏幕网格/解析/回放    └── 你的命令
 ```
 
-只用 CLI：
+- 守护进程：`bin/donsole-d.py serve`，在 `/tmp/donsole-<hash>.sock` 上监听（0600）。
+- 客户端：`bin/donsole-d.py attach`，raw 模式接管终端，负责画背景 + 转发按键 + 重绘脏行。
+- API 是逐行 JSON，例如：
 
-```bash
-git clone https://github.com/u0-ani-nya/donsole
-cd donsole
-./install.sh                # 软链到 ~/.dsh/skills/donsole 与 ~/.local/bin/donsole
+```json
+{"op":"exec","cmd":"pytest -q","timeout":120}
+{"op":"type","data":"echo hi\n"}
+{"op":"dump","lines":80}
+{"op":"resize","rows":40,"cols":120}
+{"op":"ping"}
 ```
 
-原生窗口（可选，需要 Qt6 + cmake）：
+`exec` 走的是会话里预置的 `bind -x` 快捷键（F5），所以**不会在你的提示符上留下任何
+注入痕迹**——你只会看到一行暗色的 `$ pytest -q` 和它的输出。
+
+## 远程 / SSH
+
+会话在**哪台机器上跑，socket 就在哪台机器上**。所以：
 
 ```bash
-./build.sh
-donsole                     # 检测到 build/donsole-t 就开窗口
+ssh server 'cd ~/proj && donsole open'       # 在服务器上起会话
+ssh server 'cd ~/proj && donsole run "make -j8"'   # agent 在服务器上执行
+ssh server 'cd ~/proj && donsole look -n 40'       # 看服务器上的屏幕
 ```
 
-## 用法
+你本人 `ssh -t server 'cd ~/proj && donsole attach'` 接进去，和 agent 共享同一个 tty。
+
+## 看板（可选）
+
+不想让终端被提示符占着、只想看进度时，开另一个窗口：
+
+![donsole watch](docs/preview.png)
 
 ```bash
-cd 你的项目
-donsole                          # 开窗口 / 进会话
-donsole run 'pytest -q'          # agent 在同一个终端里执行，返回输出+退出码
-donsole look                     # agent 抓屏
-donsole output --since 0         # agent 读原始输出流
-donsole info                     # busy / seq / 尺寸
-donsole prog 60 --msg 生成报告    # 进度
-donsole ask "覆盖吗?" --opt 覆盖 --opt 另存
+donsole watch      # 全屏看板：进度条 + 任务 + 共享日志，可直接回消息/答问题
+donsole board      # 一次性快照，可管道给 less
+donsole tail -f    # 只跟日志
 ```
 
-## 测试
+`watch` 和 `shell` 可以同时开：同一份状态，谁写谁读都一致。
+
+
+## 关于窗口尺寸
+
+- 会话是在**当前窗口**里创建的，所以提示符一开始就在左上角。
+- 放大/缩小窗口后，会话里的守护进程会在 0.4 秒内把画面归位：先发 clear 把内容推进滚动
+  缓冲，再让 shell 在左上角重画提示符——不会“掉到下面”。
+- 用 `donsole attach` 接一个已经存在的会话时，也会先归位再接管。
+- 壁纸是 **Konsole 配色方案**决定的：在普通窗口里 `donsole shell` 不会带壁纸，要壁纸就
+  用 `donsole` / `donsole console` 开新窗口。
+
+## 会话宿主
+
+会话**不靠 multiplexer**（不需要 GNU screen / tmux）：
+
+| 形态 | 会话谁持有 | 平台 |
+|---|---|---|
+| `donsole`（原生窗口） | `donsole-t` 自己 fork pty / 起 ConPTY | Linux / macOS / Windows |
+| `donsole shell`（文本模式） | `donsole-d.py` 自己起 pty，客户端通过 socket 接入 | Linux / macOS / WSL |
+| `donsole open` / agent 的 `run` | 同上，socket 在 `/tmp/donsole-<hash>.sock` | 同上 |
+
+`Ctrl-A d` 脱离、`donsole attach` 再接回，是 donsole 自己实现的，不是 screen 的键位。
+
+## 在别的环境里
+
+`donsole doctor` 会列一遍当前机器缺什么。
+
+| 环境 | 共享终端 | 壁纸 | 说明 |
+|---|---|---|---|
+| Linux + KDE Konsole | ✅ | ✅ | 完整体验（`donsole`） |
+| Linux + GNOME / XFCE / 其它终端 | ✅ `donsole shell` | ✗ | 终端没有“配色方案壁纸”这层接口；可自己在终端设置里放同一张图 |
+| macOS | ✅ | ✗ | `forkpty`（`util.h`）；缺 `flock` 自动改用 mkdir 锁；bash 建议 4.4+（`brew install bash`） |
+| Windows + WSL | ✅ | ✗ | 同 Linux |
+| Windows 原生 | ✅ 源码就绪 | ✗ | `donsole-t` 走 **ConPTY**（Win10 1809+），不需要 screen/tmux；文本模式的 `donsole shell` 仍然只在 POSIX 可用 |
+| SSH 远程 | ✅ | 取决于本地终端 | 会话在远端跑，壁纸是本地终端的设置 |
+
+壁纸那列是 ✗ 的原因：它靠 Konsole `.colorscheme` 里的 `Wallpaper=`。GNOME Terminal、
+Windows Terminal、iTerm2 各有各的背景图配置，donsole 不会去改别人的配置。
+
+## 目录长什么样
+
+```
+<项目>/.donsole/
+├── project.json      # 项目名、阶段、进度、当前动作
+├── tasks.json        # 任务列表
+├── events.jsonl      # 日志 + 双向消息 + 提问/回答（只追加）
+├── asks/Q1.json      # 待回答 / 已回答的提问
+├── shell/
+│   ├── alive         # shell 的存活锁（flock）
+│   ├── queue/        # agent 排进来的命令
+│   ├── out/          # agent 命令的输出
+│   ├── done/         # agent 命令的退出码
+│   └── transcript.log
+├── cursors/          # 各自读到第几行了
+└── lock              # flock
+```
+
+状态目录解析顺序：`--dir` → `$DONSOLE_DIR` → 向上找最近的 `.donsole` → `./.donsole`。
+在项目任意子目录里跑都落到同一份状态。
+
+建议加进 `.gitignore`：
 
 ```bash
-python3 tests/session_test.py    # 26 项：API、注入、前台程序、客户端、崩溃恢复
-python3 tests/tui_test.py        # 17 项：看板 / watch
+echo '.donsole/' >> .gitignore
 ```
 
-## 限制
+## 安装 / 卸载
 
-- Linux 已验证；macOS 用 `forkpty`（源码就绪），Windows 用 ConPTY（源码就绪，未实测）。
-- 需要 bash 4.4+、python3、jq。
-- 仓库**不附带壁纸**：`--wallpaper` 指定你自己的图片，`tools/make_mosaic.py` 生成文本客户端的背景。
-- 一个状态目录一个会话。
+```bash
+./install.sh            # 软链接到 ~/.dsh/skills/donsole + ~/.local/bin/donsole
+./install.sh --copy     # 复制一份
+./install.sh --uninstall
+```
 
-## License
+依赖：`bash` 4.4+、`jq`、`flock`（util-linux）。
 
-MIT。见 [LICENSE](LICENSE)。
+## 常见问题
+
+**agent 说没有 shell 在跑？** 让他提醒你开一个：`donsole shell`。或者你在别的终端
+先跑起来，再让他干活。
+
+**`donsole run` 卡住不动？** 命令是前台执行的，会占住你的终端；长命令要 `--timeout` 给足。
+你按 Ctrl-C 会打断它，agent 那边会收到 130。
+
+**跑 vim / less / python 可以吗？** 可以，执行前会把终端还原成正常模式，退出后恢复。
+但 `run` 注入的命令是前台管道，不适合跑全屏程序——那种你自己敲。
+
+**agent 的提问超时了？** 说明你没开 shell/watch。开一个窗口跑着，或者让他在对话里直接问。
+
+**两边内容不一致？** 都读同一个目录；检查是不是在别的目录跑的（`donsole path` 告诉你用的是哪个）。
+
+**清空重来？** `donsole reset --yes`（只删 `.donsole/`）。

@@ -43,7 +43,7 @@ mkdir -p "$SKILLS_DIR" "$BIN_DIR"
 if [[ $MODE == copy ]]; then
   rm -rf "$DEST"
   mkdir -p "$DEST"
-  cp -R "$SRC/bin" "$SRC/src" "$SRC/tests" "$SRC/tools" "$SRC/docs" "$SRC/SKILL.md" "$SRC/README.md" "$SRC/build.sh" "$DEST/"
+  cp -R "$SRC/bin" "$SRC/tests" "$SRC/docs" "$SRC/SKILL.md" "$SRC/README.md" "$DEST/"
 else
   rm -rf "$DEST"
   ln -s "$SRC" "$DEST"
@@ -59,4 +59,4 @@ case ":$PATH:" in
   *) echo "提示: $BIN_DIR 不在 PATH 里，可把它加入 PATH，或直接用绝对路径调用。" ;;
 esac
 echo
-echo "试试:  cd 你的项目 && donsole"
+echo "试试:  cd 你的项目 && donsole watch"

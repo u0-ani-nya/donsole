@@ -6,9 +6,6 @@ whenToUse: 用户提到“控制台 / 共享终端 / 一起用 / 你在我终端
 
 # Donsole：和用户共用同一个终端
 
-> 本技能由 `dsh-donsole` 插件注册。插件自带 CLI：`bin/donsole`（装了 `install.sh` 后
-> 直接 `donsole` 可用）；没有 PATH 时用绝对路径 `<插件目录>/bin/donsole`。
-
 `donsole` 把两样东西放进同一个项目：**一个两人共用的终端会话**（`donsole` 进窗口 /
 `donsole shell` 进文本）和**一份共享状态**（进度、任务、日志、消息，存在 `.donsole/`）。
 
@@ -102,6 +99,7 @@ donsole prog 100 && donsole log "全部完成" --level ok
 | `donsole run '<cmd>' [--timeout 秒] [--bg]` | 在会话里执行，返回输出；`--bg` 只发出不等 |
 | `donsole type --cmd '文本'` / `-c` | 直接注入按键；支持 `\n \t \r \e \xHH`（如 `\x7f` 退格） |
 | `donsole look [-n N]` / `ls` | 抓当前屏幕文本（默认末 60 行） |
+| `donsole l2d [状态名]` | 切 Live2D 图层状态；`donsole l2d --list` 看可用状态 |
 | `donsole output [--since N] [--raw]` | 读**原始输出流**：seq 之后的全部字节（默认去 ANSI） |
 | `donsole stream [--since N] [-t 秒]` | 持续订阅输出流（agent 可以边跑边看） |
 | `donsole info` | 会话信息（pid / 尺寸 / 流 seq / uptime） |
@@ -213,6 +211,8 @@ socket 路径：`/tmp/donsole-<hash>.sock`（0600），hash 存在 `<状态目�
 - `donsole-t` 窗口支持鼠标拖动选中、双击选词、右键菜单、`Ctrl+Shift+C/V/A` 复制粘贴全选，
   走系统剪贴板；文本客户端（无 GUI）没有选区。
 - 背景：`donsole-t`（Qt6 原生窗口）用 QPainter 把壁纸画在文字层下面，和 Konsole 同思路，全分辨率；
+  三层顺序是 **终端文字 | l2d 图层 | 背景**，l2d 由 `--l2d <目录>`（或 `<状态目录>/l2d`）的 `manifest.json` 驱动，
+  用 `donsole l2d <状态名>` 按 agent 状态切换（thinking / idle / done …），详见 `docs/l2d.md`；
   没有编译 donsole-t 时退回文本客户端（真彩色马赛克）。两者共用同一套 socket API。
 - 一个会话可以多个窗口/终端接入（`donsole attach`）。
 - 远端子机：`ssh 主机 donsole open` 后，用 `ssh 主机 donsole run '...'` / `look` 操作同一台机器。
