@@ -325,6 +325,41 @@
     ctx.shadowOffsetY = 0;
   };
 
+  // 每行每个字符的 x 位置：按字体「自然步进」测量，而不是用固定单元格宽度。
+  // 固定单元格在非等宽字体（方正喵呜 / 华康少女之类）下会让字之间出现空隙。
+  const xsCache = new Map();
+  function lineXs(line, size, bold) {
+    const key = size + '|' + (style.family || '') + '|' + (style.weight || 400) + '|' +
+                (bold ? 1 : 0) + '|' + line;
+    let xs = xsCache.get(key);
+    if (xs) return xs;
+    xs = new Float32Array(line.length + 1);
+    let x = 0, i = 0;
+    while (i < line.length) {
+      const ch = line[i];
+      const wide = isWideCp(ch.codePointAt(0));
+      xs[i] = x;
+      ctx.font = pickFont(ch, size, bold);
+      x += ctx.measureText(ch).width;
+      if (wide) {
+        // payload 里宽字符后面跟一个补位空格：位置记在它身上，但不占宽度
+        if (i + 1 < line.length) xs[i + 1] = x;
+        i += 2;
+      } else {
+        i += 1;
+      }
+    }
+    xs[line.length] = x;
+    if (xsCache.size > 400) xsCache.clear();
+    xsCache.set(key, xs);
+    return xs;
+  }
+  // 第 c 个单元格的 x 起点 / 宽度（越界就贴到行尾）
+  function xsAt(xs, len, c) {
+    const idx = Math.max(0, Math.min(c, len));
+    return xs[idx];
+  }
+
   // 画一个窗格里的终端内容（坐标平移到 pane 左上角）
   function paintTerm(t, ox, oy) {
     if (!t) return;
@@ -338,41 +373,49 @@
     const fgDefault = t.fg || style.fg || '#e2e8f4';
 
     ctx.textBaseline = 'middle';
-    // 选区（画在文字下面）
+    // 选区（画在文字下面）——按自然步进算边界
     if (sel && sel.length === 4) {
       let [r1, c1, r2, c2] = sel;
       if (r1 > r2 || (r1 === r2 && c1 > c2)) { const tmp = [r1, c1]; [r1, c1] = [r2, c2]; [r2, c2] = tmp; }
       ctx.fillStyle = 'rgba(120,170,255,0.38)';
       for (let r = r1; r <= r2; r++) {
+        const line = lines[r] || '';
+        const xs = lineXs(line, size, false);
         const from = (r === r1) ? c1 : 0;
         const to = (r === r2) ? c2 : (cols - 1);
         if (to < from) continue;
-        ctx.fillRect(ox + from * cw, oy + r * chh, (to - from + 1) * cw, chh);
+        const x1 = xsAt(xs, line.length, from);
+        const x2 = xsAt(xs, line.length, to + 1);
+        ctx.fillRect(ox + x1, oy + r * chh, Math.max(cw, x2 - x1), chh);
       }
     }
     applyShadow();
-    // 背景色块
+    // 背景色块（跟随自然步进的单元格宽度）
     for (const item of colors) {
       const [r, c, fg, bg, bold] = item;
       if (!bg) continue;
+      const line = lines[r] || '';
+      const xs = lineXs(line, size, false);
+      const x1 = xsAt(xs, line.length, c);
+      const x2 = xsAt(xs, line.length, c + 1);
       ctx.fillStyle = '#' + (bg & 0xffffff).toString(16).padStart(6, '0');
-      ctx.fillRect(ox + c * cw, oy + r * chh, cw, chh);
+      ctx.fillRect(ox + x1, oy + r * chh, Math.max(1, x2 - x1), chh);
     }
-    // 文字
+    // 文字（按字体自然步进摆放）
     for (let r = 0; r < lines.length; r++) {
       const line = lines[r];
       if (!line) continue;
-      let x = 0;
-      for (let i = 0; i < line.length; i++) {
+      const xs = lineXs(line, size, false);
+      let i = 0;
+      while (i < line.length) {
         const ch = line[i];
         const wide = isWideCp(ch.codePointAt(0));
         if (ch !== ' ') {
           ctx.fillStyle = fgDefault;
           ctx.font = pickFont(ch, size, false);
-          ctx.fillText(ch, ox + x, oy + r * chh + chh / 2);
+          ctx.fillText(ch, ox + xs[i], oy + r * chh + chh / 2);
         }
-        if (wide) { x += cw * 2; i++; }   // 宽字符 + 补位空格，一起吃掉
-        else x += cw;
+        i += wide ? 2 : 1;
       }
     }
     // 上色（非默认色 / 加粗）
@@ -381,25 +424,30 @@
       if (!fg && !bold) continue;
       const line = lines[r] || '';
       const ch = line[c] || ' ';
+      const xs = lineXs(line, size, false);
       ctx.fillStyle = fg ? '#' + (fg & 0xffffff).toString(16).padStart(6, '0') : '#ffffff';
       ctx.font = pickFont(ch, size, !!bold);
-      ctx.fillText(ch, ox + xForCol(line, c, cw), oy + r * chh + chh / 2);
+      ctx.fillText(ch, ox + xsAt(xs, line.length, c), oy + r * chh + chh / 2);
     }
     clearShadow();
     // 光标
     if (cursor && cursor[2]) {
+      const line = lines[cursor[1]] || '';
+      const xs = lineXs(line, size, false);
       ctx.fillStyle = 'rgba(200,220,255,0.45)';
-      ctx.fillRect(ox + cursor[0] * cw, oy + cursor[1] * chh, cw, chh);
+      ctx.fillRect(ox + xsAt(xs, line.length, cursor[0]), oy + cursor[1] * chh, cw, chh);
     }
     // 输入法组合文字（带下划线）
     if (pre && pre.t) {
       applyShadow();
+      const line = lines[pre.r] || '';
+      const xs = lineXs(line, size, false);
+      const px = ox + xsAt(xs, line.length, pre.c || 0), py = oy + (pre.r || 0) * chh;
       ctx.fillStyle = 'rgba(255,255,255,0.92)';
-      const px = ox + (pre.c || 0) * cw, py = oy + (pre.r || 0) * chh;
       ctx.font = pickFont(pre.t, size, false);
       ctx.fillText(pre.t, px, py + chh / 2);
       clearShadow();
-      ctx.fillRect(px, py + chh - 2, String(pre.t).length * cw, 2);
+      ctx.fillRect(px, py + chh - 2, ctx.measureText(String(pre.t)).width, 2);
     }
   }
 
