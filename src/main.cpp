@@ -723,9 +723,18 @@ class Terminal : public QObject {
 public:
     Parser parser;
     int rows = 30, cols = 100;
+    int wantRows_ = 30, wantCols_ = 100;   // resize 合并：等稳定后再应用
+    QTimer resizeTimer_;
     QString title;
 
-    explicit Terminal(QObject *parent = nullptr) : QObject(parent) {}
+    explicit Terminal(QObject *parent = nullptr) : QObject(parent)
+    {
+        // 窗口最大化/拖拽时 Windows 会连续发很多 resize；每发一次都会让 shell 重画提示符，
+        // 屏幕上就会堆满重复的 "PS ...>"。把 PTY 的 resize 合并成「停手 150ms 后一次」。
+        resizeTimer_.setSingleShot(true);
+        resizeTimer_.setInterval(150);
+        QObject::connect(&resizeTimer_, &QTimer::timeout, this, [this] { applyPendingResize(); });
+    }
 
     // 找到可用的 shell：$DONSOLE_SHELL > PATH 上的 bash > pwsh > powershell > cmd
     static QString resolveShell()
@@ -838,12 +847,33 @@ public:
         pty_.write(text.toUtf8());   // ConPTY 输入管道始终是 UTF-8（conhost VtInputThread: til::u8u16）
     }
 
+    // 尺寸变化先记账，等不再变化（150ms）再真正 resize PTY，避免连续 resize 让 shell 刷屏
     void resizeTo(int r, int c)
     {
-        if (r == rows && c == cols) return;
-        rows = r; cols = c;
-        parser.screen.resize(r, c);
-        pty_.resize(r, c);
+        r = qMax(2, r);
+        c = qMax(4, c);
+        if (r == rows && c == cols && !resizeTimer_.isActive()) return;
+        wantRows_ = r;
+        wantCols_ = c;
+        resizeTimer_.start();
+    }
+
+    // 立即应用（启动时给 shell 一个正确初始大小，不能等）
+    void resizeNow(int r, int c)
+    {
+        wantRows_ = qMax(2, r);
+        wantCols_ = qMax(4, c);
+        resizeTimer_.stop();
+        applyPendingResize();
+    }
+
+    void applyPendingResize()
+    {
+        if (wantRows_ == rows && wantCols_ == cols) return;
+        rows = wantRows_;
+        cols = wantCols_;
+        parser.screen.resize(rows, cols);
+        pty_.resize(rows, cols);
         emit updated();
     }
 
@@ -1897,7 +1927,6 @@ public:
             lastScene_.clear();                // 新页面要完整重推一次
             relayout();
             pushScene(true);
-            syncPageMetrics();                 // 用页面 innerWidth 校准坐标比例
             applyWebBackground();              // 背景也重新下发（页面刚加载完）
             applyTermStyle();                  // 字体/颜色/阴影也重新下发
             // 页面重新加载后是内置模型；设置里选了第三方模型就重新下发
@@ -2421,26 +2450,9 @@ public:
                            {QStringLiteral("newTab"), nt}};
     }
 
-    // Qt 的逻辑像素和页面 CSS 像素通常 1:1；用页面自报的 innerWidth 反推，
-    // 万一不是（远程会话/特殊缩放），场景坐标也能对齐。
-    void syncPageMetrics()
-    {
-        if (!webL2d_) return;
-        QWebEngineView *web = webL2d_;
-        web->page()->runJavaScript(
-            QStringLiteral("(function(){return JSON.stringify([window.innerWidth, window.innerHeight]);})()"),
-            [this, web](const QVariant &v) {
-                if (!web || web != webL2d_) return;
-                const QJsonArray a = QJsonDocument::fromJson(v.toString().toUtf8()).array();
-                const qreal innerW = a.at(0).toDouble();
-                if (innerW > 1 && width() > 1) {
-                    const qreal d = width() / innerW;
-                    if (d > 0.2 && d < 5.0) dpr_ = d;
-                }
-                relayout();
-                pushScene(true);
-            });
-    }
+    // 注意：不要用页面自报的 innerWidth 去反推坐标比例。Qt 的逻辑像素与 CSS 像素本来就是
+    // 1:1；反推会在最大化/还原时因为页面尺寸滞后而算出错误比例，表现为字号忽大忽小、
+    // 右边被裁掉。dpr_ 固定为 1.0。
 
     void pushScene(bool force = false)
     {
@@ -3092,7 +3104,7 @@ public:
         const int chrome = dpx(kToolbarH) + (tabs_.size() > 1 ? dpx(kTabBarH) : 0);
         const int c = qMax(20, int(width() / cw_));
         const int r = qMax(6, int((height() - chrome) / ch_));
-        if (term) term->resizeTo(r, c);
+        if (term) term->resizeNow(r, c);
     }
 
 protected:
@@ -3294,7 +3306,6 @@ protected:
         layoutLayers();
         relayout();
         pushScene(true);
-        syncPageMetrics();
     }
 
     void wheelEvent(QWheelEvent *e) override
