@@ -2320,10 +2320,23 @@ public:
             {QStringLiteral("cur"), QJsonArray{s.cc, s.cr, (s.cursorVisible && off == 0) ? 1 : 0}},
         };
         if (withUiState) {
-            // 往回滚查看历史时，不显示光标/选区（它们对应屏幕坐标系）
-            o.insert(QStringLiteral("sel"), (hasSel_ && off == 0)
-                 ? QJsonArray{selStart_.y(), selStart_.x(), selEnd_.y(), selEnd_.x()}
-                 : QJsonArray{});
+            // 选区按绝对行存（history + screen），推给页面时换算成当前可见窗口的行号，
+            // 所以往回滚浏览历史时也能正常选中/高亮。
+            QJsonArray sel;
+            if (hasSel_) {
+                const int visStart = hist - off;
+                const bool fwd = selStart_.y() <= selEnd_.y();
+                int r1 = (fwd ? selStart_.y() : selEnd_.y()) - visStart;
+                int c1 = fwd ? selStart_.x() : selEnd_.x();
+                int r2 = (fwd ? selEnd_.y() : selStart_.y()) - visStart;
+                int c2 = fwd ? selEnd_.x() : selStart_.x();
+                if (r2 >= 0 && r1 <= s.rows - 1) {
+                    r1 = qMax(0, r1);
+                    r2 = qMin(s.rows - 1, r2);
+                    if (r1 <= r2) sel = QJsonArray{r1, c1, r2, c2};
+                }
+            }
+            o.insert(QStringLiteral("sel"), sel);
             o.insert(QStringLiteral("pre"), (preedit_.isEmpty() || off > 0)
                  ? QJsonValue()
                  : QJsonValue(QJsonObject{{QStringLiteral("t"), preedit_},
@@ -2632,6 +2645,21 @@ public:
         pushScene(true);
     }
 
+    // 按“当前可见窗口”的行列选中（回看历史时也能选）；r/c 从 0 开始
+    void selectVisible(int paneId, int r1, int c1, int r2, int c2)
+    {
+        Pane *p = panes_.value(paneId > 0 ? paneId : activePaneId());
+        if (!p || !p->term) return;
+        const int hist = p->term->parser.histSize();
+        const int off = qBound(0, p->scroll, hist);
+        const int base = hist - off;
+        selStart_ = QPoint(c1, base + r1);
+        selEnd_ = QPoint(c2, base + r2);
+        hasSel_ = true;
+        sceneDirty_ = true;
+        pushScene(true);
+    }
+
     // 回滚位置（API/脚本用）：0 = 贴底，越大越往历史里看
     void scrollPane(int paneId, int off)
     {
@@ -2805,14 +2833,19 @@ public:
         return -1;
     }
 
+    // 返回绝对行号（history + screen），这样回看历史时选区也跟着内容走
     QPoint cellAtInPane(const QPoint &pt, int paneId) const
     {
         Pane *p = panes_.value(paneId);
         if (!p || p->rect.isEmpty() || !p->term) return QPoint(-1, -1);
         const int c = int((pt.x() - p->rect.x()) / qMax(1.0, cw_));
-        const int r = int((pt.y() - p->rect.y()) / qMax(1.0, ch_));
-        const Screen &s = p->term->parser.screen;
-        return QPoint(qBound(0, c, s.cols - 1), qBound(0, r, s.rows - 1));
+        const int rVis = int((pt.y() - p->rect.y()) / qMax(1.0, ch_));
+        const Parser &parser = p->term->parser;
+        const int hist = parser.histSize();
+        const int off = qBound(0, p->scroll, hist);
+        const int absR = hist - off + rVis;
+        return QPoint(qBound(0, c, parser.screen.cols - 1),
+                      qBound(0, absR, hist + parser.screen.rows - 1));
     }
 
     void pollWebState()
@@ -3008,8 +3041,10 @@ public:
 
     void setSelection(int r1, int c1, int r2, int c2)
     {
-        selStart_ = QPoint(c1, r1);
-        selEnd_ = QPoint(c2, r2);
+        // 入参是屏幕行号；内部存绝对行号（history + screen）
+        const int hist = term ? term->parser.histSize() : 0;
+        selStart_ = QPoint(c1, r1 + hist);
+        selEnd_ = QPoint(c2, r2 + hist);
         hasSel_ = true;
         sceneDirty_ = true;
         update();
@@ -3022,8 +3057,18 @@ public:
         QPoint a = selStart_, b = selEnd_;
         if (a.y() > b.y() || (a.y() == b.y() && a.x() > b.x())) std::swap(a, b);
         const Screen &s = t->parser.screen;
+        const int hist = t->parser.histSize();
+        auto lineAt = [&](int absR) -> const QVector<Cell> * {
+            if (absR < 0) return nullptr;
+            if (absR < hist) return &t->parser.histLine(absR);
+            const int sr = absR - hist;
+            if (sr < 0 || sr >= s.rows) return nullptr;
+            return &s.grid[sr];
+        };
         QStringList lines;
-        for (int r = qMax(0, a.y()); r <= qMin(s.rows - 1, b.y()); ++r) {
+        for (int r = qMax(0, a.y()); r <= b.y(); ++r) {
+            const QVector<Cell> *row = lineAt(r);
+            if (!row) continue;
             int from = (r == a.y()) ? a.x() : 0;
             int to = (r == b.y()) ? b.x() : s.cols - 1;
             from = qBound(0, from, s.cols - 1);
@@ -3031,7 +3076,7 @@ public:
             if (to < from) continue;
             QString line;
             for (int c = from; c <= to; ++c) {
-                const char32_t ch = s.grid[r][c].ch;
+                const char32_t ch = row->at(c).ch;
                 line += QString::fromUcs4(&ch, 1);
                 if (cellWidth(ch) == 2) ++c;
             }
@@ -3424,15 +3469,19 @@ protected:
         Terminal *t = activeTerm();
         if (!t) return;
         const Screen &s = t->parser.screen;
-        if (c.y() < 0 || c.y() >= s.rows) return;
+        const int hist = t->parser.histSize();
+        const QVector<Cell> *row = nullptr;
+        if (c.y() < hist) row = &t->parser.histLine(c.y());
+        else if (c.y() - hist >= 0 && c.y() - hist < s.rows) row = &s.grid[c.y() - hist];
+        if (!row) return;
         auto isWord = [](char32_t ch) {
             return (ch >= U'0' && ch <= U'9') || (ch >= U'a' && ch <= U'z') ||
                    (ch >= U'A' && ch <= U'Z') || ch == U'_' || ch == U'-' || ch == U'.' ||
                    ch == U'/' || ch == U':' ;
         };
         int a = c.x(), b = c.x();
-        while (a > 0 && isWord(s.grid[c.y()][a - 1].ch)) --a;
-        while (b < s.cols - 1 && isWord(s.grid[c.y()][b + 1].ch)) ++b;
+        while (a > 0 && isWord(row->at(a - 1).ch)) --a;
+        while (b < s.cols - 1 && isWord(row->at(b + 1).ch)) ++b;
         selStart_ = QPoint(a, c.y());
         selEnd_ = QPoint(b, c.y());
         hasSel_ = true;
@@ -3470,8 +3519,9 @@ protected:
         else if (chosen == all) {
             Terminal *t = activeTerm();
             if (t) {
+                const int hist = t->parser.histSize();
                 selStart_ = QPoint(0, 0);
-                selEnd_ = QPoint(t->parser.screen.cols - 1, t->parser.screen.rows - 1);
+                selEnd_ = QPoint(t->parser.screen.cols - 1, hist + t->parser.screen.rows - 1);
                 hasSel_ = true;
                 sceneDirty_ = true;
             }
@@ -3529,8 +3579,9 @@ private:
         }
         if (ctrl && shift && key == Qt::Key_A) {
             if (Terminal *t = activeTerm()) {
+                const int hist = t->parser.histSize();
                 selStart_ = QPoint(0, 0);
-                selEnd_ = QPoint(t->parser.screen.cols - 1, t->parser.screen.rows - 1);
+                selEnd_ = QPoint(t->parser.screen.cols - 1, hist + t->parser.screen.rows - 1);
                 hasSel_ = true;
                 sceneDirty_ = true;
             }
@@ -3803,6 +3854,16 @@ private:
             QJsonObject out = view_->panesInfo();
             out.insert(QStringLiteral("op"), QStringLiteral("split"));
             reply(s, out);
+        } else if (op == QLatin1String("select")) {
+            if (view_) view_->selectVisible(req.value(QStringLiteral("pane")).toInt(0),
+                                            req.value(QStringLiteral("r1")).toInt(0),
+                                            req.value(QStringLiteral("c1")).toInt(0),
+                                            req.value(QStringLiteral("r2")).toInt(0),
+                                            req.value(QStringLiteral("c2")).toInt(-1));
+            reply(s, {{QStringLiteral("op"), QStringLiteral("ack")}});
+        } else if (op == QLatin1String("selected")) {
+            reply(s, {{QStringLiteral("op"), QStringLiteral("selected")},
+                      {QStringLiteral("text"), view_ ? view_->selectedText() : QString()}});
         } else if (op == QLatin1String("scroll")) {
             if (view_) view_->scrollPane(req.value(QStringLiteral("pane")).toInt(0),
                                          req.value(QStringLiteral("off")).toInt(0));
