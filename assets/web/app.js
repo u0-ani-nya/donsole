@@ -229,22 +229,239 @@
   });
 })();
 
-// ============================================================ 终端文字层（画在 webgl 画布之上）
-// C++ 侧每帧推一次屏幕内容：window.donsole.setTerm({rows,cols,cw,ch,font,size,lines,colors,cur})
+// ============================================================ 背景层（壁纸 + 染色）
+// C++ 侧在设置变化/页面加载完成后调用：
+//   window.donsole.setBg({url:'file:///...', opacity:0.84, tint:'#0a0e18', strength:0.2, base:'#0e1220'})
+// 背景由页面画，Qt 那边不再绘制壁纸，这样窗口里只有一个不透明的 Chromium 表面。
+(() => {
+  const wall = document.getElementById('wall');
+  const tint = document.getElementById('tint');
+  if (!wall) return;
+  const api = window.donsole || (window.donsole = {});
+  api.setBg = (o) => {
+    if (!o) return false;
+    if (typeof o.base === 'string' && o.base) document.body.style.backgroundColor = o.base;
+    wall.style.backgroundImage = o.url ? "url('" + o.url + "')" : 'none';
+    if (typeof o.opacity === 'number')
+      wall.style.opacity = String(Math.max(0, Math.min(1, o.opacity)));
+    if (tint) {
+      tint.style.backgroundColor = (typeof o.tint === 'string' && o.tint) ? o.tint : 'transparent';
+      tint.style.opacity = (typeof o.strength === 'number')
+        ? String(Math.max(0, Math.min(1, o.strength))) : '0';
+    }
+    return true;
+  };
+})();
+
+// ============================================================ 终端 / 标签 / 分屏（画在 webgl 画布之上）
+// C++ 侧每次变化推一次整个 scene（布局由 C++ 算好，页面只负责画）：
+//   { tabBar, tabs:[{title,active,rect,close}], activeTab,
+//     panes:[{id,rect,active,term:{cw,ch,size,lines,colors,cur,sel,pre}}],
+//     seps:[[x,y,w,h]], newTab:[x,y,w,h] }
+// 背景和立绘始终整窗（不参与切分），只有每个 pane 的终端内容按 rect 裁剪。
 (() => {
   const termCanvas = document.getElementById('term');
   if (!termCanvas) return;
   const ctx = termCanvas.getContext('2d');
-  let cur = { rows: 0, cols: 0, cw: 8, ch: 16, font: 'monospace', size: 12, glass: 0.25 };
-  let lines = [], colors = [], cursor = null, sel = null;
-  // 中文字形回退：QtWebEngine 对单一字体族的缺字形回退不如 Chrome，必须显式列出
-  const asciiFont = () => cur.size + 'px ' + cur.font + ', "Consolas", "Courier New", monospace';
-  const cjkFont = () => cur.size + 'px "Microsoft YaHei UI", "Microsoft YaHei", "SimSun", sans-serif';
-  const pickFont = (ch) => (ch && ch.codePointAt(0) >= 0x2E80 ? cjkFont() : asciiFont());
+
+  // 全局文字样式（来自 setTermStyle）
+  const style = { fg: '#e2e8f4', family: '', weight: 400, shadow: true, shadowStrength: 0.9 };
+  let scene = null;
+
+  // 字体族：C++ 侧可以指定任意已装字体（黑体 / 微软雅黑 / 方正喵呜 / 华康少女…）
+  const famCss = () => {
+    const f = (style.family || '').trim();
+    return f ? "'" + f.replace(/'/g, "\\'") + "', " : '';
+  };
+  const weightCss = (extraBold) => {
+    if (extraBold) return 'bold ';
+    const w = style.weight || 400;
+    return w >= 600 ? 'bold ' : (w >= 500 ? '500 ' : '');
+  };
+  const asciiFont = (size, bold) =>
+    weightCss(bold) + size + 'px ' + famCss() + '"Consolas", "Courier New", monospace';
+  const cjkFont = (size, bold) =>
+    weightCss(bold) + size + 'px ' + famCss() +
+    '"Microsoft YaHei UI", "Microsoft YaHei", "SimHei", "SimSun", sans-serif';
+  const pickFont = (ch, size, bold) =>
+    (ch && ch.codePointAt(0) >= 0x2E80 ? cjkFont(size, bold) : asciiFont(size, bold));
+  // 文字阴影：可开关、可调强度（不是整屏压暗的黑底）
+  const applyShadow = () => {
+    if (style.shadow) {
+      const a = (typeof style.shadowStrength === 'number') ? style.shadowStrength : 0.9;
+      ctx.shadowColor = 'rgba(0,0,0,' + a + ')';
+      ctx.shadowBlur = 2;
+      ctx.shadowOffsetX = 0;
+      ctx.shadowOffsetY = 1;
+    } else {
+      clearShadow();
+    }
+  };
+  const clearShadow = () => {
+    ctx.shadowColor = 'transparent';
+    ctx.shadowBlur = 0;
+    ctx.shadowOffsetX = 0;
+    ctx.shadowOffsetY = 0;
+  };
+
+  // 画一个窗格里的终端内容（坐标平移到 pane 左上角）
+  function paintTerm(t, ox, oy) {
+    if (!t) return;
+    const cw = t.cw || 8, chh = t.ch || 16, size = t.size || 12;
+    const cols = t.cols || 0;
+    const lines = t.lines || [];
+    const colors = t.colors || [];
+    const sel = t.sel || null;
+    const cursor = t.cur || null;
+    const pre = t.pre || null;
+    const fgDefault = t.fg || style.fg || '#e2e8f4';
+
+    ctx.textBaseline = 'middle';
+    // 选区（画在文字下面）
+    if (sel && sel.length === 4) {
+      let [r1, c1, r2, c2] = sel;
+      if (r1 > r2 || (r1 === r2 && c1 > c2)) { const tmp = [r1, c1]; [r1, c1] = [r2, c2]; [r2, c2] = tmp; }
+      ctx.fillStyle = 'rgba(120,170,255,0.38)';
+      for (let r = r1; r <= r2; r++) {
+        const from = (r === r1) ? c1 : 0;
+        const to = (r === r2) ? c2 : (cols - 1);
+        if (to < from) continue;
+        ctx.fillRect(ox + from * cw, oy + r * chh, (to - from + 1) * cw, chh);
+      }
+    }
+    applyShadow();
+    // 背景色块
+    for (const item of colors) {
+      const [r, c, fg, bg, bold] = item;
+      if (!bg) continue;
+      ctx.fillStyle = '#' + (bg & 0xffffff).toString(16).padStart(6, '0');
+      ctx.fillRect(ox + c * cw, oy + r * chh, cw, chh);
+    }
+    // 文字
+    for (let r = 0; r < lines.length; r++) {
+      const line = lines[r];
+      if (!line) continue;
+      let x = 0;
+      for (const ch of line) {
+        if (ch !== ' ') {
+          ctx.fillStyle = fgDefault;
+          ctx.font = pickFont(ch, size, false);
+          ctx.fillText(ch, ox + x, oy + r * chh + chh / 2);
+        }
+        x += cw;
+      }
+    }
+    // 上色（非默认色 / 加粗）
+    for (const item of colors) {
+      const [r, c, fg, bg, bold] = item;
+      if (!fg && !bold) continue;
+      const line = lines[r] || '';
+      const arr = Array.from(line);
+      const ch = arr[c] || ' ';
+      ctx.fillStyle = fg ? '#' + (fg & 0xffffff).toString(16).padStart(6, '0') : '#ffffff';
+      ctx.font = pickFont(ch, size, !!bold);
+      ctx.fillText(ch, ox + arr.slice(0, c).join('').length * cw, oy + r * chh + chh / 2);
+    }
+    clearShadow();
+    // 光标
+    if (cursor && cursor[2]) {
+      ctx.fillStyle = 'rgba(200,220,255,0.45)';
+      ctx.fillRect(ox + cursor[0] * cw, oy + cursor[1] * chh, cw, chh);
+    }
+    // 输入法组合文字（带下划线）
+    if (pre && pre.t) {
+      applyShadow();
+      ctx.fillStyle = 'rgba(255,255,255,0.92)';
+      const px = ox + (pre.c || 0) * cw, py = oy + (pre.r || 0) * chh;
+      ctx.font = pickFont(pre.t, size, false);
+      ctx.fillText(pre.t, px, py + chh / 2);
+      clearShadow();
+      ctx.fillRect(px, py + chh - 2, String(pre.t).length * cw, 2);
+    }
+  }
+
+  // 工具栏（新建标签页 / 拆分视图 / 复制 / 粘贴 / 设置）——按钮矩形由 C++ 算
+  function paintToolbar(sc) {
+    const H = sc.toolbarH || 0;
+    if (!H) return;
+    ctx.fillStyle = 'rgba(16,21,31,0.92)';
+    ctx.fillRect(0, 0, window.innerWidth, H);
+    ctx.textBaseline = 'middle';
+    ctx.font = '12px "Microsoft YaHei UI", "Microsoft YaHei", sans-serif';
+    for (const b of (sc.toolbar || [])) {
+      const r = b.rect || [];
+      if (r.length !== 4) continue;
+      const [x, y, w, h] = r;
+      ctx.fillStyle = 'rgba(38,52,72,0.9)';
+      ctx.fillRect(x, y, w, h);
+      ctx.strokeStyle = 'rgba(120,150,190,0.35)';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
+      ctx.fillStyle = '#dbe6f5';
+      ctx.fillText(b.label || '', x + 10, y + h / 2);
+    }
+  }
+
+  // 标签条：每个标签 = [状态] Donsole-<对话标题>，矩形也是 C++ 算的
+  function paintTabs(sc) {
+    const H = sc.tabBar || 0;
+    if (!H) return;
+    const barY = sc.toolbarH || 0;
+    ctx.fillStyle = 'rgba(9,12,20,0.9)';
+    ctx.fillRect(0, barY, window.innerWidth, H);
+    ctx.font = '12px "Microsoft YaHei UI", "Microsoft YaHei", sans-serif';
+    ctx.textBaseline = 'middle';
+    for (const tab of (sc.tabs || [])) {
+      const r = tab.rect || [];
+      if (r.length !== 4) continue;
+      const [x, y, w, h] = r;
+      ctx.fillStyle = tab.active ? 'rgba(38,52,72,0.95)' : 'rgba(20,26,38,0.8)';
+      ctx.fillRect(x, y, w, h);
+      if (tab.active) {
+        ctx.fillStyle = 'rgba(90,200,190,0.95)';
+        ctx.fillRect(x + 6, y + h - 2, w - 12, 2);
+      }
+      // 状态字形：红=未连接 / 黄=忙碌 / 绿=空闲
+      const state = String(tab.state || 'offline');
+      const dot = state === 'offline' ? '#d9534f'
+                : (state === 'working' || state === 'thinking') ? '#f0ad4e' : '#5cb85c';
+      ctx.fillStyle = dot;
+      ctx.fillText(String(tab.mark || '\u25CF'), x + 9, y + h / 2);
+      // Donsole-<AI 对话标题>
+      const t0 = String(tab.title || '');
+      const label = t0 ? 'Donsole-' + t0 : 'Donsole';
+      ctx.fillStyle = tab.active ? '#eaf2ff' : '#9fb0c8';
+      const cr = tab.close || [];
+      const maxW = w - 44;
+      let shown = label;
+      while (shown.length > 1 && ctx.measureText(shown).width > maxW) shown = shown.slice(0, -1);
+      if (shown.length < label.length) shown = shown.slice(0, -1) + '\u2026';
+      ctx.fillText(shown, x + 24, y + h / 2);
+      if (cr.length === 4) {
+        ctx.strokeStyle = tab.active ? '#cfe6ff' : '#8fa0b8';
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(cr[0] + 3, cr[1] + 3);
+        ctx.lineTo(cr[0] + cr[2] - 3, cr[1] + cr[3] - 3);
+        ctx.moveTo(cr[0] + cr[2] - 3, cr[1] + 3);
+        ctx.lineTo(cr[0] + 3, cr[1] + cr[3] - 3);
+        ctx.stroke();
+      }
+    }
+    const nt = sc.newTab || [];
+    if (nt.length === 4) {
+      const cx = nt[0] + nt[2] / 2, cy = nt[1] + nt[3] / 2;
+      ctx.strokeStyle = '#9fb0c8';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(cx - 5, cy); ctx.lineTo(cx + 5, cy);
+      ctx.moveTo(cx, cy - 5); ctx.lineTo(cx, cy + 5);
+      ctx.stroke();
+    }
+  }
 
   function paint() {
     const dpr = window.devicePixelRatio || 1;
-    // 画布铺满整个窗口（否则拉伸窗口时玻璃底会露出边）
     const W = window.innerWidth, H = window.innerHeight;
     if (termCanvas.width !== Math.ceil(W * dpr) || termCanvas.height !== Math.ceil(H * dpr)) {
       termCanvas.width = Math.ceil(W * dpr);
@@ -253,100 +470,78 @@
     termCanvas.style.width = W + 'px';
     termCanvas.style.height = H + 'px';
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    clearShadow();
     ctx.clearRect(0, 0, W, H);
-    if (cur.glass > 0) {
-      ctx.fillStyle = 'rgba(8,10,18,' + cur.glass + ')';
-      ctx.fillRect(0, 0, W, H);
+    if (!scene) return;
+    paintToolbar(scene);
+    paintTabs(scene);
+    for (const p of (scene.panes || [])) {
+      const r = p.rect || [];
+      if (r.length !== 4) continue;
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(r[0], r[1], r[2], r[3]);
+      ctx.clip();
+      paintTerm(p.term || {}, r[0], r[1]);
+      if (p.active) {
+        clearShadow();
+        ctx.strokeStyle = 'rgba(90,200,190,0.45)';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(r[0] + 0.5, r[1] + 0.5, r[2] - 1, r[3] - 1);
+      }
+      ctx.restore();
     }
-    // 选区高亮（画在文字下面、立绘上面）
-    if (sel && sel.length === 4) {
-      let [r1, c1, r2, c2] = sel;
-      if (r1 > r2 || (r1 === r2 && c1 > c2)) { const t = [r1, c1]; [r1, c1] = [r2, c2]; [r2, c2] = t; }
-      ctx.fillStyle = 'rgba(120,170,255,0.38)';
-      for (let r = r1; r <= r2; r++) {
-        const from = (r === r1) ? c1 : 0;
-        const to = (r === r2) ? c2 : (cur.cols - 1);
-        if (to < from) continue;
-        ctx.fillRect(from * cur.cw, r * cur.ch, (to - from + 1) * cur.cw, cur.ch);
+    // 分屏标题条：移到新标签页 / 最大化 / 关闭（Konsole 的 TerminalHeaderBar）
+    for (const p of (scene.panes || [])) {
+      const hr = p.header || [];
+      if (hr.length !== 4) continue;
+      ctx.fillStyle = 'rgba(18,24,34,0.92)';
+      ctx.fillRect(hr[0], hr[1], hr[2], hr[3]);
+      ctx.textBaseline = 'middle';
+      ctx.font = '11px "Microsoft YaHei UI", "Microsoft YaHei", sans-serif';
+      ctx.fillStyle = p.active ? '#cfe0f5' : '#8fa3bd';
+      let t = String(p.htitle || '');
+      const maxW = hr[2] - 78;
+      while (t.length > 1 && ctx.measureText(t).width > maxW) t = t.slice(0, -1);
+      ctx.fillText(t, hr[0] + 8, hr[1] + hr[3] / 2);
+      for (const b of (p.hbtns || [])) {
+        const r = b.rect || [];
+        if (r.length !== 4) continue;
+        ctx.fillStyle = b.id === 'close' ? 'rgba(140,70,70,0.4)' : 'rgba(70,95,130,0.4)';
+        ctx.fillRect(r[0], r[1], r[2], r[3]);
+        ctx.fillStyle = '#d8e6f8';
+        ctx.font = '12px sans-serif';
+        const g = b.id === 'move' ? '\u2197' : (b.id === 'max' ? (p.max ? '\u25A0' : '\u25A1') : '\u00D7');
+        ctx.fillText(g, r[0] + r[2] / 2 - 4, r[1] + r[3] / 2);
+        ctx.font = '11px "Microsoft YaHei UI", "Microsoft YaHei", sans-serif';
       }
     }
-    ctx.font = asciiFont();
-    ctx.textBaseline = 'middle';
-    // 深色描边阴影：叠在立绘上也看得清
-    ctx.shadowColor = 'rgba(0,0,0,0.9)';
-    ctx.shadowBlur = 2;
-    ctx.shadowOffsetX = 0;
-    ctx.shadowOffsetY = 1;
-
-    // 背景色块
-    for (const [r, c, fg, bg, bold] of colors) {
-      if (!bg) continue;
-      ctx.fillStyle = '#' + (bg & 0xffffff).toString(16).padStart(6, '0');
-      ctx.fillRect(c * cur.cw, r * cur.ch, cur.cw, cur.ch);
-    }
-    // 文字
-    for (let r = 0; r < lines.length; r++) {
-      const line = lines[r];
-      if (!line) continue;
-      ctx.fillStyle = cur.fg || '#e2e8f4';
-      let x = 0;
-      for (const ch of line) {
-        if (ch !== ' ') {
-          ctx.fillStyle = cur.fg || '#e2e8f4';
-          ctx.font = pickFont(ch);
-          ctx.fillText(ch, x, r * cur.ch + cur.ch / 2);
-        }
-        x += cur.cw;
-      }
-      ctx.font = asciiFont();
-    }
-    // 上色（非默认色/加粗）
-    for (const [r, c, fg, bg, bold] of colors) {
-      if (!fg && !bold) continue;
-      const line = lines[r] || '';
-      const ch = Array.from(line)[c] || ' ';
-      ctx.fillStyle = fg ? '#' + (fg & 0xffffff).toString(16).padStart(6, '0') : '#ffffff';
-      ctx.font = (bold ? 'bold ' : '') + pickFont(ch);
-      ctx.fillText(ch, Array.from(line).slice(0, c).join('').length * cur.cw,
-                   r * cur.ch + cur.ch / 2);
-      ctx.font = asciiFont();
-    }
-    ctx.shadowColor = 'transparent';
-    ctx.shadowBlur = 0;
-    // 光标
-    if (cursor && cursor[2]) {
-      ctx.fillStyle = 'rgba(200,220,255,0.45)';
-      ctx.fillRect(cursor[0] * cur.cw, cursor[1] * cur.ch, cur.cw, cur.ch);
+    // 分割条
+    clearShadow();
+    for (const s of (scene.seps || [])) {
+      if (!s || s.length !== 4) continue;
+      ctx.fillStyle = 'rgba(120,150,190,0.18)';
+      ctx.fillRect(s[0], s[1], s[2], s[3]);
+      ctx.fillStyle = 'rgba(140,170,210,0.55)';
+      if (s[2] < s[3]) ctx.fillRect(s[0] + s[2] / 2 - 1, s[1] + 4, 2, s[3] - 8);
+      else ctx.fillRect(s[0] + 4, s[1] + s[3] / 2 - 1, s[2] - 8, 2);
     }
   }
 
   window.addEventListener('resize', () => paint());
 
-  // C++ 侧：文字颜色 / 玻璃底
-  window.donsole = window.donsole || {};
-  window.donsole.setTermStyle = (o) => {
-    if (!o) return;
-    if (typeof o.fg === 'string' && o.fg) cur.fg = o.fg;
-    if (typeof o.glass === 'number') cur.glass = Math.max(0, Math.min(0.85, o.glass));
-    paint();
-  };
-  window.donsole.getLayout = () => ({ scale: cfg.scale, offsetX: cfg.offsetX || 0, offsetY: cfg.offsetY || 0, anchor: cfg.anchor });
-
   const api = window.donsole || {};
-  api.setTerm = (payload) => {
-    if (!payload) return;
-    cur.rows = payload.rows || cur.rows;
-    cur.cols = payload.cols || cur.cols;
-    cur.cw = payload.cw || cur.cw;
-    cur.ch = payload.ch || cur.ch;
-    cur.font = payload.font || cur.font;
-    cur.size = payload.size || cur.size;
-    cur.fg = payload.fg || cur.fg;
-    if (typeof payload.glass === 'number') cur.glass = payload.glass;
-    lines = payload.lines || [];
-    colors = payload.colors || [];
-    cursor = payload.cur || null;
-    sel = payload.sel || null;
+  // C++ 侧每次推整个场景（标签条 + 每个窗格的终端内容 + 分割条）
+  api.setScene = (s) => { if (!s) return; scene = s; paint(); };
+  // C++ 侧：字体族 / 字重 / 颜色 / 阴影
+  api.setTermStyle = (o) => {
+    if (!o) return;
+    if (typeof o.fg === 'string' && o.fg) style.fg = o.fg;
+    if (typeof o.font === 'string') style.family = o.font;
+    if (typeof o.weight === 'number') style.weight = o.weight;
+    if (typeof o.shadow === 'boolean') style.shadow = o.shadow;
+    if (typeof o.shadowStrength === 'number')
+      style.shadowStrength = Math.max(0, Math.min(1, o.shadowStrength));
     paint();
   };
   window.donsole = api;

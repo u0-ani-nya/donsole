@@ -152,11 +152,14 @@ if ($Dist) {
         }
     }
 
-    # WT 的 OpenConsole 后端（conpty.dll 负责找同目录的 OpenConsole.exe）
-    $conptyDir = Join-Path $root 'third_party\conpty'
-    foreach ($f in 'conpty.dll', 'OpenConsole.exe') {
-        $src = Join-Path $conptyDir $f
-        if (Test-Path $src) { Copy-Item $src $distDir -Force }
+    # 默认不发 WT 的 OpenConsole 后端（OpenConsole 会把子进程拉到 Low 完整性，见问题记录）。
+    # 需要时设置环境变量 DONSOLE_WT_CONPTY=1 再打包。
+    if ($env:DONSOLE_WT_CONPTY -eq '1') {
+        $conptyDir = Join-Path $root 'third_party\conpty'
+        foreach ($f in 'conpty.dll', 'OpenConsole.exe') {
+            $src = Join-Path $conptyDir $f
+            if (Test-Path $src) { Copy-Item $src $distDir -Force }
+        }
     }
 
     Write-Host "复制 Qt WebEngine 资源（L2D 用）..." -ForegroundColor DarkGray

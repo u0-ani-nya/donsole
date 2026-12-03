@@ -1,4 +1,4 @@
-# 给 donsole-t.exe 做 Authenticode 签名（拿到代码签名证书后用）
+﻿# 给 donsole-t.exe 做 Authenticode 签名（拿到代码签名证书后用）
 #
 # 用法：
 #   .\sign.ps1 -File dist\donsole-t.exe -Pfx mycert.pfx -PfxPassword '***'

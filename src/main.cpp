@@ -1,5 +1,9 @@
 // donsole-t —— 独立终端窗口（Qt6 / C++，跨 Linux、macOS、Windows）
 #include "screen.h"
+#include <QLocalServer>
+#include <QLocalSocket>
+#include <QThread>
+#include <QRandomGenerator>
 
 #include <QtWidgets>
 #include <QtNetwork>
@@ -93,6 +97,190 @@ static ConptyApi &conptyApi()
 }
 #endif
 
+
+#ifdef Q_OS_WIN
+#include <windows.h>
+#include <tlhelp32.h>
+#include <userenv.h>
+
+static FILE *donLogFile()
+{
+    static FILE *f = nullptr;
+    static bool tried = false;
+    if (tried) return f;
+    tried = true;
+    const QString path = QCoreApplication::applicationDirPath() + QStringLiteral("/donsole-debug.log");
+    f = fopen(path.toLocal8Bit().constData(), "a");
+    return f;
+}
+#define DONLOG(...) do { FILE *f_ = donLogFile(); if (f_) { fprintf(f_, __VA_ARGS__); fflush(f_); } fprintf(stderr, __VA_ARGS__); } while (0)
+
+static DWORD curProcessIL()
+{
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return 0;
+    DWORD need = 0, rid = 0;
+    GetTokenInformation(tok, TokenIntegrityLevel, nullptr, 0, &need);
+    if (need) {
+        QByteArray buf(int(need), 0);
+        if (GetTokenInformation(tok, TokenIntegrityLevel, buf.data(), need, &need)) {
+            auto *tml = reinterpret_cast<TOKEN_MANDATORY_LABEL *>(buf.data());
+            if (tml->Label.Sid) {
+                const DWORD *sub = GetSidSubAuthority(tml->Label.Sid, *GetSidSubAuthorityCount(tml->Label.Sid) - 1);
+                if (sub) rid = *sub;
+            }
+        }
+    }
+    CloseHandle(tok);
+    return rid;
+}
+
+static DWORD pidIL(DWORD pid)
+{
+    if (!pid) return 0;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return 0;
+    HANDLE tok = nullptr;
+    DWORD rid = 0;
+    if (OpenProcessToken(h, TOKEN_QUERY, &tok)) {
+        DWORD need = 0;
+        GetTokenInformation(tok, TokenIntegrityLevel, nullptr, 0, &need);
+        if (need) {
+            QByteArray buf(int(need), 0);
+            if (GetTokenInformation(tok, TokenIntegrityLevel, buf.data(), need, &need)) {
+                auto *tml = reinterpret_cast<TOKEN_MANDATORY_LABEL *>(buf.data());
+                if (tml->Label.Sid) {
+                    const DWORD *sub = GetSidSubAuthority(tml->Label.Sid, *GetSidSubAuthorityCount(tml->Label.Sid) - 1);
+                    if (sub) rid = *sub;
+                }
+            }
+        }
+        CloseHandle(tok);
+    }
+    CloseHandle(h);
+    return rid;
+}
+
+static DWORD findExplorerPid2()
+{
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    DWORD pid = 0;
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            std::wstring n(pe.szExeFile);
+            for (auto &c : n) c = wchar_t(towlower(c));
+            if (n == L"explorer.exe") { pid = pe.th32ProcessID; break; }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return pid;
+}
+
+// 方法 B：复制 explorer(Medium) 令牌 + 当前用户的真实环境块 → Medium 进程
+static bool launchUnelevated(const QString &exe, const QStringList &args)
+{
+    const DWORD pid = findExplorerPid2();
+    if (!pid) { DONLOG("donsole-t: 找不到 explorer.exe\n"); return false; }
+    HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hp) { DONLOG("donsole-t: OpenProcess(explorer) 失败 %lu\n", GetLastError()); return false; }
+    HANDLE tok = nullptr, dup = nullptr;
+    bool ok = OpenProcessToken(hp, TOKEN_DUPLICATE | TOKEN_QUERY, &tok) != 0;
+    CloseHandle(hp);
+    if (!ok) { DONLOG("donsole-t: OpenProcessToken 失败 %lu\n", GetLastError()); return false; }
+    ok = DuplicateTokenEx(tok, MAXIMUM_ALLOWED, nullptr, SecurityImpersonation, TokenPrimary, &dup) != 0;
+    CloseHandle(tok);
+    if (!ok) { DONLOG("donsole-t: DuplicateTokenEx 失败 %lu\n", GetLastError()); return false; }
+
+    LPVOID envBlock = nullptr;
+    CreateEnvironmentBlock(&envBlock, dup, FALSE);
+
+    QString cmd = QStringLiteral("\"%1\"").arg(exe);
+    for (const QString &a : args) cmd += QStringLiteral(" \"%1\"").arg(a);
+    std::wstring cmdW = cmd.toStdWString();
+    const std::wstring exeW = exe.toStdWString();
+    const std::wstring cwdW = QCoreApplication::applicationDirPath().toStdWString();
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    ok = CreateProcessWithTokenW(dup, LOGON_WITH_PROFILE, exeW.c_str(), cmdW.data(),
+                                 CREATE_UNICODE_ENVIRONMENT, envBlock, cwdW.c_str(), &si, &pi) != 0;
+    if (envBlock) DestroyEnvironmentBlock(envBlock);
+    if (ok) {
+        DONLOG("donsole-t: 降权 GUI 已启动 pid=%lu\n", pi.dwProcessId);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    } else {
+        DONLOG("donsole-t: CreateProcessWithTokenW 失败 %lu\n", GetLastError());
+    }
+    CloseHandle(dup);
+    return ok;
+}
+
+// 把当前进程放进一个 “关掉 job 句柄就杀光成员” 的 job 对象。
+// 只给 GUI 进程用：它启动的 QtWebEngineProcess / 本地 ConPTY shell 都会成为 job 成员，
+// 于是进程被 taskkill、崩溃、或被上层杀掉时，这些子进程会跟着消失，不会留下孤儿
+// （之前就留过 1 GB 的 QtWebEngineProcess，把可用内存压到 2 GB 以下）。
+// 句柄故意不关：进程退出时系统关掉它 -> job 关闭 -> 成员全部终止。
+static void ensureChildrenDieWithUs()
+{
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    if (!job) {
+        DONLOG("donsole-t: CreateJobObject 失败 %lu（不启用子进程回收）\n", GetLastError());
+        return;
+    }
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION info{};
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info, sizeof(info))) {
+        DONLOG("donsole-t: SetInformationJobObject 失败 %lu\n", GetLastError());
+        CloseHandle(job);
+        return;
+    }
+    if (!AssignProcessToJobObject(job, GetCurrentProcess())) {
+        // 常见于已经处在别人的 job 里（沙箱/终端托管）；Windows 8+ 支持嵌套 job，
+        // 失败不影响功能，只是没有孤儿回收。
+        DONLOG("donsole-t: AssignProcessToJobObject 失败 %lu（子进程不会随本进程回收）\n", GetLastError());
+        CloseHandle(job);
+        return;
+    }
+    DONLOG("donsole-t: Job Object 已启用：子进程随本进程退出\n");
+}
+
+// 崩溃时把异常码、地址和所在模块写进 donsole-debug.log（0xc0000409 这类 abort/fastfail
+// 在事件查看器里只看到 ucrtbase.dll，看不出是哪段代码；有了模块+偏移才好定位）。
+static LONG WINAPI donCrashFilter(EXCEPTION_POINTERS *ep)
+{
+    const DWORD code = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionCode : 0;
+    void *addr = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionAddress : nullptr;
+    wchar_t mod[MAX_PATH] = L"?";
+    long long off = 0;
+    HMODULE hm = nullptr;
+    if (addr && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                                       | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                   reinterpret_cast<LPCWSTR>(addr), &hm)) {
+        GetModuleFileNameW(hm, mod, MAX_PATH);
+        off = static_cast<long long>(reinterpret_cast<char *>(addr) - reinterpret_cast<char *>(hm));
+    }
+    DONLOG("donsole-t: 未处理异常 code=0x%08lx addr=%p module=%ls +0x%llx\n",
+           code, addr, mod, off);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+#endif
+
+#ifndef Q_OS_WIN
+#define DONLOG(...) do { } while (0)   // 非 Windows 没有 donsole-debug.log
+#endif
+
+// Qt 的 qWarning/qFatal 也写进同一个日志：qFatal 会 abort，日志里就留得下那句话。
+static void donQtMessageHandler(QtMsgType type, const QMessageLogContext &, const QString &msg)
+{
+    DONLOG("donsole-t: qt[%d] %s\n", int(type), qPrintable(msg));
+    if (type == QtFatalMsg) abort();
+}
+
+
+
 class Pty : public QObject {
     Q_OBJECT
 public:
@@ -103,6 +291,28 @@ public:
                const QHash<QString, QString> &env, int rows, int cols);
     void write(const QByteArray &data);
     void resize(int rows, int cols);
+    bool startRemote(const QString &pipeName);
+    bool startServer(const QString &pipeName);
+    // 分裂模式多窗格：所有窗格共用一个管道，帧里带 pane id
+    bool attachShared(const QString &pipeName, int paneId);
+    void setPaneId(int id) { paneId_ = id; }
+    int paneId() const { return paneId_; }
+    void sendFrame(char type, const QByteArray &payload = {});
+    static QLocalSocket *&shared()
+    {
+        static QLocalSocket *s = nullptr;
+        return s;
+    }
+    static QByteArray &sharedRx()
+    {
+        static QByteArray b;
+        return b;
+    }
+    static QHash<int, Pty *> &peers()
+    {
+        static QHash<int, Pty *> h;
+        return h;
+    }
     qint64 shellPid() const { return pid_; }
     qint64 foregroundPgrp() const;
     bool isOpen() const {
@@ -123,6 +333,10 @@ private:
     int fd_ = -1;
     qint64 pid_ = 0;
     QSocketNotifier *notifier_ = nullptr;
+    // 分裂模式（管理员 High host + Medium GUI）：非空时按键/输出走命名管道，而不是本机 pty
+    QLocalSocket *remote_ = nullptr;
+    QByteArray rx_;
+    int paneId_ = 1;
 #ifdef Q_OS_WIN
     HANDLE pipeIn_ = nullptr, pipeOut_ = nullptr, hpc_ = nullptr;
     PROCESS_INFORMATION pi_{};
@@ -130,6 +344,140 @@ private:
     static DWORD WINAPI readerThread(LPVOID param);
 #endif
 };
+
+
+// ===== 分裂模式：命名管道帧协议 type(1)+pane(1)+len(u32 LE)+payload =====
+// 'I' 输入 / 'D' 输出 / 'R' resize / 'X' 退出 / 'C' 新建窗格
+void Pty::sendFrame(char type, const QByteArray &payload)
+{
+    QLocalSocket *sock = remote_ ? remote_ : shared();
+    if (!sock || sock->state() != QLocalSocket::ConnectedState) return;
+    QByteArray b;
+    b.append(type);
+    b.append(char(paneId_ & 0xff));
+    const quint32 n = quint32(payload.size());
+    b.append(char(n & 0xff)); b.append(char((n >> 8) & 0xff));
+    b.append(char((n >> 16) & 0xff)); b.append(char((n >> 24) & 0xff));
+    b.append(payload);
+    sock->write(b);
+    sock->flush();
+}
+
+// 共享管道的读循环：按 pane id 把输出/退出分发给各窗格的 Pty
+static void ptyPumpShared()
+{
+    QLocalSocket *sock = Pty::shared();
+    if (!sock) return;
+    QByteArray &rx = Pty::sharedRx();
+    rx += sock->readAll();
+    while (rx.size() >= 6) {
+        const char type = rx.at(0);
+        const int pane = quint8(rx.at(1));
+        const quint32 n = quint32(quint8(rx.at(2))) | (quint32(quint8(rx.at(3))) << 8)
+                        | (quint32(quint8(rx.at(4))) << 16) | (quint32(quint8(rx.at(5))) << 24);
+        if (quint32(rx.size()) < 6 + n) break;
+        const QByteArray pl = rx.mid(6, int(n));
+        rx.remove(0, 6 + int(n));
+        Pty *p = Pty::peers().value(pane);
+        if (!p) continue;
+        if (type == 0x44) emit p->dataReady(pl);
+        else if (type == 0x58) emit p->exited();
+    }
+}
+
+bool Pty::attachShared(const QString &pipeName, int paneId)
+{
+    paneId_ = paneId;
+    peers().insert(paneId_, this);
+    if (!shared()) {
+        auto *srv = new QLocalServer(this);
+        srv->setSocketOptions(QLocalServer::WorldAccessOption);
+        if (!srv->listen(pipeName)) {
+            fprintf(stderr, "donsole-t: GUI listen %s failed: %s\n",
+                    qPrintable(pipeName), qPrintable(srv->errorString()));
+            peers().remove(paneId_);
+            return false;
+        }
+        fprintf(stderr, "donsole-t: GUI listening %s, waiting for pty host...\n", qPrintable(pipeName));
+        if (!srv->waitForNewConnection(20000)) {
+            fprintf(stderr, "donsole-t: 等不到 pty host\n");
+            peers().remove(paneId_);
+            return false;
+        }
+        QLocalSocket *sock = srv->nextPendingConnection();
+        if (!sock) { peers().remove(paneId_); return false; }
+        shared() = sock;
+        sharedRx().clear();
+        QObject::connect(sock, &QLocalSocket::readyRead, srv, [] { ptyPumpShared(); });
+        QObject::connect(sock, &QLocalSocket::disconnected, srv, [] {
+            // host 没了：所有窗格都算退出
+            const QList<int> ids = Pty::peers().keys();
+            for (int id : ids) {
+                if (Pty *p = Pty::peers().take(id)) emit p->exited();
+            }
+            Pty::shared() = nullptr;
+        });
+        fprintf(stderr, "donsole-t: pty host connected (shared)\n");
+    }
+    // 让 host 为这个窗格开一个 shell（第一个窗格 host 已经起好，重复无妨：host 会跳过已存在的 id）
+    sendFrame(0x43);
+    return true;
+}
+
+static void ptyPumpFrames(Pty *self, QLocalSocket *sock, QByteArray *rx)
+{
+    *rx += sock->readAll();
+    while (rx->size() >= 5) {
+        const char type = rx->at(0);
+        const quint32 n = quint32(quint8(rx->at(1))) | (quint32(quint8(rx->at(2))) << 8)
+                        | (quint32(quint8(rx->at(3))) << 16) | (quint32(quint8(rx->at(4))) << 24);
+        if (quint32(rx->size()) < 5 + n) break;
+        const QByteArray pl = rx->mid(5, int(n));
+        rx->remove(0, 5 + int(n));
+        if (type == 0x44) emit self->dataReady(pl);
+        else if (type == 0x58) emit self->exited();
+    }
+}
+
+bool Pty::startRemote(const QString &pipeName)
+{
+    remote_ = new QLocalSocket(this);
+    for (int i = 0; i < 40; ++i) {
+        remote_->connectToServer(pipeName);
+        if (remote_->waitForConnected(500)) break;
+        QThread::msleep(250);
+    }
+    if (remote_->state() != QLocalSocket::ConnectedState) {
+        fprintf(stderr, "donsole-t: host 连不上 GUI 管道 %s\n", qPrintable(pipeName));
+        delete remote_; remote_ = nullptr; return false;
+    }
+    fprintf(stderr, "donsole-t: host 已连上 GUI %s\n", qPrintable(pipeName));
+    QObject::connect(remote_, &QLocalSocket::readyRead, this, [this] { ptyPumpFrames(this, remote_, &rx_); });
+    QObject::connect(remote_, &QLocalSocket::disconnected, this, [this] { emit exited(); });
+    return true;
+}
+
+bool Pty::startServer(const QString &pipeName)
+{
+    auto *srv = new QLocalServer(this);
+    srv->setSocketOptions(QLocalServer::WorldAccessOption);
+    if (!srv->listen(pipeName)) {
+        fprintf(stderr, "donsole-t: GUI listen %s failed: %s\n",
+                qPrintable(pipeName), qPrintable(srv->errorString()));
+        return false;
+    }
+    fprintf(stderr, "donsole-t: GUI listening %s, waiting for pty host...\n", qPrintable(pipeName));
+    if (!srv->waitForNewConnection(20000)) {
+        fprintf(stderr, "donsole-t: 等不到 pty host\n");
+        return false;
+    }
+    remote_ = srv->nextPendingConnection();
+    if (!remote_) return false;
+    fprintf(stderr, "donsole-t: pty host connected\n");
+    QObject::connect(remote_, &QLocalSocket::readyRead, this, [this] { ptyPumpFrames(this, remote_, &rx_); });
+    QObject::connect(remote_, &QLocalSocket::disconnected, this, [this] { emit exited(); });
+    return true;
+}
 
 #ifndef Q_OS_WIN
 
@@ -177,11 +525,13 @@ void Pty::readAvailable()
 
 void Pty::write(const QByteArray &data)
 {
+    if (remote_) { sendFrame(0x49, data); return; }
     if (fd_ >= 0) { ssize_t n = ::write(fd_, data.constData(), size_t(data.size())); Q_UNUSED(n); }
 }
 
 void Pty::resize(int rows, int cols)
 {
+    if (remote_) { QByteArray pl; pl.append(char(rows & 0xff)); pl.append(char((rows >> 8) & 0xff)); pl.append(char(cols & 0xff)); pl.append(char((cols >> 8) & 0xff)); sendFrame(0x52, pl); return; }
     if (fd_ < 0) return;
     struct winsize ws{};
     ws.ws_row = rows;
@@ -202,6 +552,12 @@ qint64 Pty::foregroundPgrp() const
 
 void Pty::closePty()
 {
+    if (remote_) { sendFrame(0x58); remote_->disconnectFromServer(); remote_->deleteLater(); remote_ = nullptr; return; }
+    if (shared() && peers().value(paneId_) == this) {
+        sendFrame(0x58);          // 让 host 关掉这个窗格的 shell
+        peers().remove(paneId_);
+        return;
+    }
     if (notifier_) { notifier_->setEnabled(false); delete notifier_; notifier_ = nullptr; }
     if (fd_ >= 0) { ::close(fd_); fd_ = -1; }
 }
@@ -325,11 +681,13 @@ bool Pty::start(const QString &program, const QStringList &args, const QString &
 
 void Pty::write(const QByteArray &data)
 {
+    if (remote_) { sendFrame(0x49, data); return; }
     if (pipeIn_) { DWORD n = 0; WriteFile(pipeIn_, data.constData(), DWORD(data.size()), &n, nullptr); }
 }
 
 void Pty::resize(int rows, int cols)
 {
+    if (remote_) { QByteArray pl; pl.append(char(rows & 0xff)); pl.append(char((rows >> 8) & 0xff)); pl.append(char(cols & 0xff)); pl.append(char((cols >> 8) & 0xff)); sendFrame(0x52, pl); return; }
     if (hpc_) conptyApi().resize(hpc_, COORD{SHORT(cols), SHORT(rows)});
 }
 
@@ -346,6 +704,12 @@ qint64 Pty::foregroundPgrp() const
 
 void Pty::closePty()
 {
+    if (remote_) { sendFrame(0x58); remote_->disconnectFromServer(); remote_->deleteLater(); remote_ = nullptr; return; }
+    if (shared() && peers().value(paneId_) == this) {
+        sendFrame(0x58);          // 让 host 关掉这个窗格的 shell
+        peers().remove(paneId_);
+        return;
+    }
     if (hpc_) { conptyApi().close(hpc_); hpc_ = nullptr; }
     if (pipeIn_) { CloseHandle(pipeIn_); pipeIn_ = nullptr; }
     if (pipeOut_) { CloseHandle(pipeOut_); pipeOut_ = nullptr; }
@@ -393,9 +757,24 @@ public:
 
     // bash 才走 --rcfile（donsole 的 F5 bind -x 精确 exec 依赖 bash）
     bool usesRc() const { return rcLoaded_; }
+    void setRemotePipe(const QString &n) { remotePipe_ = n; }
+    void setRemotePane(int id) { remotePane_ = id; }
+    Pty *rawPty() { return &pty_; }
 
     bool start(const QString &stateDir, const QString &shell = QString())
     {
+        if (!remotePipe_.isEmpty()) {
+            pty_.setPaneId(remotePane_);
+            if (!pty_.attachShared(remotePipe_, remotePane_)) {
+                fprintf(stderr, "donsole-t: pty host 不可用，回退本地 pty\n");
+                remotePipe_.clear();
+            } else {
+                connect(&pty_, &Pty::dataReady, this, &Terminal::onData);
+                connect(&pty_, &Pty::exited, this, &Terminal::exited);
+                pty_.resize(rows, cols);
+                return true;
+            }
+        }
         QString sh = shell.isEmpty() ? resolveShell() : shell;
         // Windows 的 CreateProcessW 给了 lpApplicationName 就必须是完整路径
         if (QFileInfo(sh).isRelative()) {
@@ -515,6 +894,8 @@ private:
     Pty pty_;
     QString runDir_;
     bool rcLoaded_ = false;
+    QString remotePipe_;
+    int remotePane_ = 1;        // 分裂模式下的窗格 id（host 按它路由）
     bool mbcs_ = false;   // 非 bash：中文系统下 ConPTY 输入输出都是本地代码页(GBK)
     int outSeq_ = 0;
     QVector<QPair<int, QString>> outChunks_;
@@ -795,8 +1176,11 @@ struct UiSettings {
     double l2dOffsetX = 0.0;
     QString l2dCustom;                                 // 第三方 model3.json
     double fontSize = 11.5;
-    double termGlass = 0.25;
     QString termFg = QStringLiteral("#e2e8f4");
+    QString termFontFamily;            // 字体族（黑体/微软雅黑/方正喵呜/华康少女…），空 = 系统等宽
+    int termWeight = 400;              // 400 常规 / 500 中等 / 700 加粗
+    bool termShadow = true;            // 文字阴影（不是全局黑底）
+    double termShadowStrength = 0.9;   // 阴影不透明度 0..1
     QString bgTint = QStringLiteral("#0a0e18");
     double bgTintStrength = 0.0;
     bool rememberWindow = true;
@@ -826,8 +1210,11 @@ struct UiSettings {
         s.l2dOffsetX = l.value(QStringLiteral("offsetX")).toDouble(s.l2dOffsetX);
         s.l2dCustom = l.value(QStringLiteral("customModel")).toString();
         s.fontSize = t.value(QStringLiteral("fontSize")).toDouble(s.fontSize);
-        s.termGlass = t.value(QStringLiteral("glass")).toDouble(s.termGlass);
         s.termFg = t.value(QStringLiteral("fg")).toString(s.termFg);
+        s.termFontFamily = t.value(QStringLiteral("font")).toString(s.termFontFamily);
+        s.termWeight = t.value(QStringLiteral("weight")).toInt(s.termWeight);
+        s.termShadow = t.value(QStringLiteral("shadow")).toBool(s.termShadow);
+        s.termShadowStrength = t.value(QStringLiteral("shadowStrength")).toDouble(s.termShadowStrength);
         s.bgTint = b.value(QStringLiteral("tint")).toString(s.bgTint);
         s.bgTintStrength = b.value(QStringLiteral("tintStrength")).toDouble(s.bgTintStrength);
         s.rememberWindow = t.value(QStringLiteral("rememberWindow")).toBool(true);
@@ -849,6 +1236,11 @@ struct UiSettings {
                       {QStringLiteral("offsetX"), l2dOffsetX},
                       {QStringLiteral("customModel"), l2dCustom}};
         QJsonObject t{{QStringLiteral("fontSize"), fontSize},
+                      {QStringLiteral("fg"), termFg},
+                      {QStringLiteral("font"), termFontFamily},
+                      {QStringLiteral("weight"), termWeight},
+                      {QStringLiteral("shadow"), termShadow},
+                      {QStringLiteral("shadowStrength"), termShadowStrength},
                       {QStringLiteral("rememberWindow"), rememberWindow}};
         QJsonObject o{{QStringLiteral("background"), b},
                       {QStringLiteral("l2d"), l},
@@ -1028,17 +1420,37 @@ public:
         fontBox_->setSingleStep(0.5);
         fontBox_->setValue(s_.fontSize);
         twL->addRow(QStringLiteral("字号"), fontBox_);
-        auto *glassRow = new QHBoxLayout;
-        glass_ = new QSlider(Qt::Horizontal);
-        glass_->setRange(0, 70);
-        glass_->setValue(int(s_.termGlass * 100));
-        glassLabel_ = new QLabel(QString::number(int(s_.termGlass * 100)) + QStringLiteral("%"));
-        glassLabel_->setFixedWidth(48);
-        glassRow->addWidget(glass_, 1);
-        glassRow->addWidget(glassLabel_);
-        twL->addRow(QStringLiteral("文字玻璃底"), glassRow);
-        connect(glass_, &QSlider::valueChanged, this, [this](int v) {
-            glassLabel_->setText(QString::number(v) + QStringLiteral("%"));
+        // 字体族：列出系统里装了的字体（黑体 / 微软雅黑 / 方正喵呜 / 华康少女…都能选）
+        termFont_ = new QFontComboBox;
+        if (!s_.termFontFamily.isEmpty()) termFont_->setCurrentFont(QFont(s_.termFontFamily));
+        twL->addRow(QStringLiteral("字体"), termFont_);
+
+        weight_ = new QComboBox;
+        weight_->addItem(QStringLiteral("常规"), 400);
+        weight_->addItem(QStringLiteral("中等"), 500);
+        weight_->addItem(QStringLiteral("加粗"), 700);
+        {
+            const int idx = weight_->findData(s_.termWeight);
+            weight_->setCurrentIndex(idx >= 0 ? idx : 0);
+        }
+        twL->addRow(QStringLiteral("字重"), weight_);
+
+        auto *shadowRow = new QHBoxLayout;
+        shadow_ = new QCheckBox(QStringLiteral("启用"));
+        shadow_->setChecked(s_.termShadow);
+        shadowSlider_ = new QSlider(Qt::Horizontal);
+        shadowSlider_->setRange(0, 100);
+        shadowSlider_->setValue(int(s_.termShadowStrength * 100));
+        shadowLabel_ = new QLabel(QString::number(int(s_.termShadowStrength * 100)) + QStringLiteral("%"));
+        shadowLabel_->setFixedWidth(48);
+        shadowRow->addWidget(shadow_);
+        shadowRow->addWidget(shadowSlider_, 1);
+        shadowRow->addWidget(shadowLabel_);
+        twL->addRow(QStringLiteral("文字阴影"), shadowRow);
+        shadowSlider_->setEnabled(shadow_->isChecked());
+        connect(shadow_, &QCheckBox::toggled, shadowSlider_, &QWidget::setEnabled);
+        connect(shadowSlider_, &QSlider::valueChanged, this, [this](int v) {
+            shadowLabel_->setText(QString::number(v) + QStringLiteral("%"));
         });
         auto *fgRow = new QHBoxLayout;
         fgBtn_ = new QPushButton;
@@ -1077,24 +1489,39 @@ public:
         credit->setTextFormat(Qt::RichText);
         credit->setTextInteractionFlags(Qt::TextBrowserInteraction);
         credit->setOpenExternalLinks(false);
-        // 显式处理链接：默认浏览器 + 两条兜底（管理员权限下 ShellExecute 可能失败）
-            connect(credit, &QLabel::linkActivated, this, [](const QString &url) {
-            // 用系统默认浏览器打开；管理员权限下 ShellExecute 可能静默失败，再兜一层 rundll32
+        // 显式处理链接：默认浏览器 + （Windows）管理员权限下的 rundll32 兜底
+        connect(credit, &QLabel::linkActivated, this, [](const QString &url) {
             const bool ok = QDesktopServices::openUrl(QUrl(url));
             fprintf(stderr, "donsole-t: open-url %s -> %d\n", qPrintable(url), ok ? 1 : 0);
             if (ok) return;
+#ifdef Q_OS_WIN
+            // 管理员权限下 ShellExecute 可能静默失败，再兜一层 rundll32（仅 Windows）
             QProcess::startDetached(QStringLiteral("rundll32.exe"),
                                     {QStringLiteral("url.dll,FileProtocolHandler"), url});
+#else
+            Q_UNUSED(url);
+#endif
         });
         credit->setWordWrap(true);
-        credit->setText(QStringLiteral(
-            "<h3>donsole 1.2.0 / Windows</h3>"
+        // 版本/平台跟着实际构建走（Linux 上不能再写 Windows）
+        QString platName = QStringLiteral("Linux");
+#ifdef Q_OS_WIN
+        platName = QStringLiteral("Windows");
+#elif defined(Q_OS_MACOS)
+        platName = QStringLiteral("macOS");
+#endif
+        QString creditHtml = QStringLiteral(
+            "<h3>donsole 1.5 / %1</h3>"
             "<p>制作：<a href=\"https://github.com/u0-ani-nya\">悠绫</a></p>"
             "<p>大肥鱼 Live2D 模型：<a href=\"https://space.bilibili.com/13737731\">@神宫凉子</a>"
             " 和 <a href=\"https://space.bilibili.com/3546725618813315\">@霓虹猫_NeonNeko</a></p>"
             "<p>背景：<a href=\"https://min-chi.material.jp/\">みんちりえ</a></p>"
-            "<p style=\"color:#888\">Live2D Cubism Core、pixi-live2d-display 遵循各自许可；"
-            "ConPTY 后端来自 Windows Terminal（MIT）。</p>"));
+            "<p style=\"color:#888\">Live2D Cubism Core、pixi-live2d-display 遵循各自许可").arg(platName);
+#ifdef Q_OS_WIN
+        creditHtml += QStringLiteral("；ConPTY 后端来自 Windows Terminal（MIT）");
+#endif
+        creditHtml += QStringLiteral("。</p>");
+        credit->setText(creditHtml);
         aboutL->addWidget(credit);
         aboutL->addStretch(1);
         stack_->addWidget(about);
@@ -1163,8 +1590,11 @@ public:
         s.l2dCustom = (modelSel_->currentData().toString() == QLatin1String("custom"))
                           ? l2dCustom_->text().trimmed() : QString();
         s.fontSize = fontBox_->value();
-        s.termGlass = glass_->value() / 100.0;
         if (QColor(fgHex_->text()).isValid()) s.termFg = fgHex_->text().trimmed();
+        s.termFontFamily = termFont_->currentFont().family();
+        s.termWeight = weight_->currentData().toInt();
+        s.termShadow = shadow_->isChecked();
+        s.termShadowStrength = shadowSlider_->value() / 100.0;
         if (QColor(tintHex_->text()).isValid()) s.bgTint = tintHex_->text().trimmed();
         s.bgTintStrength = tintStrength_->value() / 100.0;
         s.rememberWindow = remember_->isChecked();
@@ -1217,8 +1647,13 @@ private:
     QComboBox *pack_ = nullptr, *mode_ = nullptr;
     QLineEdit *customPath_ = nullptr, *l2dCustom_ = nullptr;
     QComboBox *modelSel_ = nullptr;
-    QSlider *opacity_ = nullptr, *scale_ = nullptr, *offset_ = nullptr, *glass_ = nullptr;
-    QLabel *scaleLabel_ = nullptr, *offsetLabel_ = nullptr, *glassLabel_ = nullptr;
+    QSlider *opacity_ = nullptr, *scale_ = nullptr, *offset_ = nullptr;
+    QLabel *scaleLabel_ = nullptr, *offsetLabel_ = nullptr;
+    QFontComboBox *termFont_ = nullptr;
+    QComboBox *weight_ = nullptr;
+    QCheckBox *shadow_ = nullptr;
+    QSlider *shadowSlider_ = nullptr;
+    QLabel *shadowLabel_ = nullptr;
     QPushButton *fgBtn_ = nullptr, *tintBtn_ = nullptr;
     QLineEdit *fgHex_ = nullptr, *tintHex_ = nullptr;
     QSlider *tintStrength_ = nullptr;
@@ -1228,50 +1663,41 @@ private:
     QLabel *preview_ = nullptr;
 };
 
-// ============================================================ 文字覆盖层（web l2d 模式下叠在 QWebEngineView 之上）
-class PaintOverlay : public QWidget {
-public:
-    std::function<void(QPainter &)> draw;
-
-    explicit PaintOverlay(QWidget *parent = nullptr) : QWidget(parent)
-    {
-        setAttribute(Qt::WA_TransparentForMouseEvents);
-        setAttribute(Qt::WA_NoSystemBackground);
-        setAttribute(Qt::WA_TranslucentBackground);
-    }
-
-protected:
-    void paintEvent(QPaintEvent *) override
-    {
-        if (!draw) return;
-        QPainter p(this);
-        draw(p);
-    }
-};
-
 // ============================================================ 视图
 class TermView : public QWidget {
     Q_OBJECT
 public:
     Terminal *term = nullptr;
     QPixmap wallpaper;
+    QString wallpaperPath_;       // web 模式下把这张图交给页面当背景
     qreal wallpaperOpacity = 0.45;
     QString assetsDir;
     UiSettings uiSettings;
     L2dLayer *l2d_ = nullptr;
     QWebEngineView *webL2d_ = nullptr;   // 实时 l2d
-    PaintOverlay *overlay_ = nullptr;
-    QTimer *overlayTimer_ = nullptr;
     bool webMode_ = false;
     QString webStatePath_;
     QString webState_;
+    QDateTime webStateMtime_;          // state 文件的最后生效时间（只认变化）
+    QString appliedL2dModel_;          // 当前已下发的模型（""=内置大肥鱼）
     QTimer webPoll_;
     QTimer termPush_;
     QTimer fbPush_;
+    QTimer cursorPush_;                // 视线跟随限流（30fps）
+    qreal cursorX_ = 0, cursorY_ = -1;
+    qreal cursorSentX_ = 1e9, cursorSentY_ = 1e9;
+    QByteArray lastTermJson_;          // 上次推给页面的终端内容（没变化就不重画）
     bool termDirty_ = false;
     bool adjustMode_ = false;
     QPoint adjustLast_;
     QColor baseColor = QColor(14, 18, 32);
+    // ---- 标题状态 ----
+    QString sessionName_;      // 由 API 传入；空 = 未连接
+    QString sessionState_;     // idle / working / thinking / done / offline
+    QTimer titleTimer_;
+    int spinnerFrame_ = 0;
+    QString titleIconKey_;       // 当前图标状态（offline/busy/idle），避免每帧重画
+    QIcon baseIcon_;             // 程序图标，状态色点画在它右下角
     QFont termFont;
     QString pendingKeys_;         // 首屏之前的按键缓冲
     QString preedit_;            // 输入法组合中的文字
@@ -1279,6 +1705,7 @@ public:
     explicit TermView(Terminal *t, QWidget *parent = nullptr) : QWidget(parent), term(t)
     {
         setFocusPolicy(Qt::StrongFocus);
+        setAcceptDrops(true);
         setAttribute(Qt::WA_InputMethodEnabled, true);   // 中文输入法
         setInputMethodHints(Qt::ImhNoPredictiveText);
         setMouseTracking(true);                 // 没有按键也要收到 mouseMove（视线跟随）
@@ -1295,14 +1722,127 @@ public:
                 term->writeText(pendingKeys_);
                 pendingKeys_.clear();
             }
-            update();
+            if (!webMode_) update();  // web 模式下文字由页面画
         });
-        connect(term, &Terminal::titleChanged, this, [this](const QString &t) { setWindowTitle(t); });
+        // 标题由 donsole 自己管理（会话名 + 状态指示），不再跟随 shell 标题
+        titleTimer_.setInterval(120);
+        connect(&titleTimer_, &QTimer::timeout, this, [this] { updateTitle(); });
+        titleTimer_.start();
+        updateTitle();
     }
+
+    // 每个标签有自己的标题和状态；窗口标题/图标跟当前标签走。
+    void setSessionName(const QString &name)
+    {
+        sessionName_ = name;
+        if (activeTab_ >= 0 && activeTab_ < tabs_.size()) tabs_[activeTab_].title = name.trimmed();
+        sceneDirty_ = true;
+        updateTitle();
+        pushScene();
+    }
+    QString sessionName() const { return sessionName_; }
+    void setSessionState(const QString &state)
+    {
+        sessionState_ = state;
+        if (activeTab_ >= 0 && activeTab_ < tabs_.size()) tabs_[activeTab_].state = state;
+        sceneDirty_ = true;
+        updateTitle();
+        pushScene();
+    }
+    QString sessionState() const { return sessionState_; }
+
+    // 标签条上的状态字形：○ 未连接 / ● 空闲 / 盲文点旋转 忙碌
+    static QString tabMark(const QString &state, int frame)
+    {
+        static const char *kSpinner[] = { "\u280B", "\u2819", "\u2839", "\u2838", "\u283C",
+                                          "\u2834", "\u2826", "\u2827", "\u2807", "\u280F" };
+        const bool busy = (state == QLatin1String("working") || state == QLatin1String("thinking"));
+        if (state.isEmpty()) return QStringLiteral("\u25CB");
+        if (busy) return QString::fromUtf8(kSpinner[frame % 10]);
+        return QStringLiteral("\u25CF");
+    }
+
+    void updateTitle()
+    {
+        // 多标签时窗口标题只写 Donsole（各标签各自带 [状态] Donsole-<标题>）；
+        // 只剩一个标签时，把它的标题提升为窗口标题。
+        const bool multi = tabs_.size() > 1;
+        QString state = sessionState_;
+        QString name = sessionName_;
+        if (activeTab_ >= 0 && activeTab_ < tabs_.size()) {
+            state = tabs_[activeTab_].state;
+            name = tabs_[activeTab_].title;
+        }
+        const bool busy = (state == QLatin1String("working") || state == QLatin1String("thinking"));
+        const bool offline = !multi && name.isEmpty();
+        QString title;
+        if (multi) {
+            title = QStringLiteral("Donsole");
+        } else {
+            QString mark;
+            if (offline) mark = QStringLiteral("\u25CB");
+            else if (busy) mark = tabMark(state, spinnerFrame_++);
+            else mark = QStringLiteral("\u25CF");
+            const QString shown = offline ? QStringLiteral("\u672A\u8FDE\u63A5") : name;
+            title = mark + QStringLiteral(" Donsole-") + shown;
+        }
+        if (title != windowTitle()) setWindowTitle(title);
+        if (busy || multi) sceneDirty_ = true;   // 忙碌时让标签条上的旋转字形跟着动
+        updateTitleIcon(busy, offline);
+    }
+
+    // 切换标签后把标题/状态同步回来（窗口标题、图标都跟当前标签）
+    void syncActiveTabState()
+    {
+        if (activeTab_ >= 0 && activeTab_ < tabs_.size()) {
+            sessionState_ = tabs_[activeTab_].state;
+            sessionName_ = tabs_[activeTab_].title;
+        }
+        sceneDirty_ = true;
+        updateTitle();
+    }
+
+    // 窗口图标就用原来那张 logo，不要再往上叠状态色点（会盖住画面）。
+    // 连接/任务状态只体现在标题文字（[状态] Donsole-<标题>）和标签条上。
+    void setBaseIcon(const QIcon &ic)
+    {
+        baseIcon_ = ic;
+        titleIconKey_.clear();
+        updateTitle();
+    }
+
+    void updateTitleIcon(bool busy, bool offline)
+    {
+        Q_UNUSED(busy);
+        Q_UNUSED(offline);
+        if (baseIcon_.isNull() || titleIconKey_ == QLatin1String("base")) return;
+        titleIconKey_ = QStringLiteral("base");
+        if (QApplication *a = qobject_cast<QApplication *>(QCoreApplication::instance()))
+            a->setWindowIcon(baseIcon_);
+    }
+
+    // 输入法组合文字：非 web 模式由 Qt 直接画在光标处；web 模式随 termPayload 的
+    // "pre" 字段推给页面，由页面画布绘制（这样窗口里只有一个 Chromium 表面，
+    // 不再需要那个会跟 WebEngine 抢合成的透明覆盖层）。
+    void drawPreedit(QPainter &p)
+    {
+        if (!term) return;
+        const Screen &s = term->parser.screen;
+        if (preedit_.isEmpty()) return;
+        p.setFont(termFont);
+        p.setPen(QColor(255, 255, 255, 235));
+        const QRectF cur(s.cc * cw_, s.cr * ch_, cw_, ch_);
+        p.drawText(cur, Qt::AlignVCenter | Qt::AlignLeft, preedit_);
+        p.fillRect(QRectF(cur.left(), cur.bottom() - 1, preedit_.size() * cw_, 1),
+                   QColor(140, 190, 255, 200));
+    }
+
 
     void setWallpaper(const QString &path)
     {
         if (!wallpaper.load(path)) return;
+        wallpaperPath_ = QFileInfo(path).absoluteFilePath();
+        applyWebBackground();
         update();
     }
 
@@ -1318,39 +1858,6 @@ public:
         return ok;
     }
 
-    // web L2D 模式下，文字由页面绘制；选区/光标画在覆盖层上才看得见
-    void drawSelectionLayer(QPainter &p)
-    {
-        if (!term) return;
-        const Screen &s = term->parser.screen;
-        if (hasSel_) {
-            QPoint a = selStart_, b = selEnd_;
-            if (a.y() > b.y() || (a.y() == b.y() && a.x() > b.x())) std::swap(a, b);
-            const QColor hl(120, 170, 255, 110);
-            for (int r = qMax(0, a.y()); r <= qMin(s.rows - 1, b.y()); ++r) {
-                const int from = (r == a.y()) ? a.x() : 0;
-                const int to = (r == b.y()) ? b.x() : s.cols - 1;
-                if (to < from) continue;
-                p.fillRect(QRectF(from * cw_, r * ch_, (to - from + 1) * cw_, ch_), hl);
-            }
-        }
-        if (!preedit_.isEmpty()) {
-            QFont f = termFont;
-            p.setFont(f);
-            p.setPen(QColor(255, 255, 255, 235));
-            const QRectF cur(s.cc * cw_, s.cr * ch_, cw_, ch_);
-            p.drawText(cur, Qt::AlignVCenter | Qt::AlignLeft, preedit_);
-            p.fillRect(QRectF(cur.left(), cur.bottom() - 1, preedit_.size() * cw_, 1),
-                       QColor(140, 190, 255, 200));
-        }
-        if (s.cursorVisible) {
-            QRectF cur(s.cc * cw_, s.cr * ch_, cw_, ch_);
-            QColor c = s.fg ? QColor(s.fg) : QColor(kDefaultFg);
-            c.setAlpha(160);
-            p.fillRect(cur, c);
-        }
-    }
-
     // —— 实时 L2D：QWebEngineView 叠在壁纸之上、文字之下
     bool startWebL2d(const QUrl &url, const QString &statePath)
     {
@@ -1361,12 +1868,22 @@ public:
         web->setContextMenuPolicy(Qt::NoContextMenu);
         web->setFocusPolicy(Qt::NoFocus);
         if (auto *pg = web->page()) {
-            pg->setBackgroundColor(Qt::transparent);
+            // 不透明页面：透明页面会走“独立表面 + 父窗口 alpha 合成”的路径，实测立绘连续
+            // 动画时整窗内容会偶发丢失一帧（剩壁纸）。不透明后由 Chromium 自己出完整画面。
+            pg->setBackgroundColor(QColor(14, 18, 32));   // 与 baseColor 一致
             pg->settings()->setAttribute(QWebEngineSettings::LocalContentCanAccessFileUrls, true);
             pg->settings()->setAttribute(QWebEngineSettings::LocalContentCanAccessRemoteUrls, false);
+            // 页面进程（QtWebEngineProcess）死掉时，L2D 和终端文字会一起消失（两者都画在页面里）。
+            // 这里只记录终止原因，不做任何“自动恢复”——原因查清楚之前不掩盖现象。
+            QObject::connect(pg, &QWebEnginePage::renderProcessTerminated, this,
+                             [](QWebEnginePage::RenderProcessTerminationStatus st, int code) {
+                DONLOG("donsole-t: l2d 页面进程终止 status=%d exit=%d（2=崩溃 3=被杀；降权 GUI 的 stderr 在 donsole-gui.log）\n",
+                       int(st), code);
+            });
         }
         web->load(url);
         setFocus(Qt::OtherFocusReason);
+        DONLOG("donsole-t: l2d 页面加载中 %s\n", qPrintable(url.toString()));
 
         webL2d_ = web;
         webMode_ = true;
@@ -1374,43 +1891,44 @@ public:
         webState_ = QStringLiteral("idle");
         web->page()->runJavaScript(QStringLiteral("window.donsole && window.donsole.setState('idle')"));
 
-        // 文字层不再用 Qt 控件（会被 WebEngine 的 GPU 层盖住），改为在页面里画（见 pushTerm）
+        // 文字层不再用 Qt 控件（会被 WebEngine 的 GPU 层盖住），改为在页面里画（见 pushTerm）。
+        // 输入法组合文字也一样进页面（termPayload 的 "pre" 字段）。不再创建叠加在
+        // Chromium 表面之上的半透明 Qt 控件——它会和 WebEngine 抢合成，立绘逐帧刷新时
+        // 整窗每隔几秒闪一下。
 
-        // 终端文字：推到页面里画（页面内的画布在 webgl 画布之上，z 序天然正确）
-        if (!overlay_) {
-            overlay_ = new PaintOverlay(this);
-            overlay_->draw = [this](QPainter &p) { drawSelectionLayer(p); };
-        }
-        overlay_->setGeometry(rect());
-        overlay_->show();
-        overlay_->raise();
-        if (!overlayTimer_) {
-            overlayTimer_ = new QTimer(this);
-            overlayTimer_->setInterval(100);
-            QObject::connect(overlayTimer_, &QTimer::timeout, this, [this] {
-                if (overlay_) overlay_->update();
-            });
-            overlayTimer_->start();
-        }
-
-        QObject::connect(term, &Terminal::updated, this, [this] { termDirty_ = true; });
         QObject::connect(web, &QWebEngineView::loadFinished, this, [this](bool ok) {
             if (!ok) return;
             termDirty_ = false;
-            pushTerm();
+            lastScene_.clear();                // 新页面要完整重推一次
+            relayout();
+            pushScene(true);
+            syncPageMetrics();                 // 用页面 innerWidth 校准坐标比例
+            applyWebBackground();              // 背景也重新下发（页面刚加载完）
+            applyTermStyle();                  // 字体/颜色/阴影也重新下发
+            // 页面重新加载后是内置模型；设置里选了第三方模型就重新下发
+            if (!uiSettings.l2dCustom.isEmpty())
+                applyL2dModel(uiSettings.l2dCustom, true);
+            else
+                appliedL2dModel_.clear();
             const QString st = webState_;      // 页面就绪后重新下发当前状态
             webState_.clear();
             setL2dState(st.isEmpty() ? QStringLiteral("idle") : st);
             adjustApply(true);
         });
-        fbPush_.setInterval(500);
-        QObject::connect(&fbPush_, &QTimer::timeout, this, [this] { pushTerm(); });
+        fbPush_.setInterval(500);              // 兜底：内容没变时 pushScene 会自己跳过
+        QObject::connect(&fbPush_, &QTimer::timeout, this, [this] { pushScene(); });
         fbPush_.start();
         termPush_.setInterval(40);
         QObject::connect(&termPush_, &QTimer::timeout, this, [this] {
-            if (termDirty_) { termDirty_ = false; pushTerm(); }
+            if (termDirty_) { termDirty_ = false; sceneDirty_ = true; }
+            pushScene();
         });
         termPush_.start();
+
+        // 视线跟随限流：mouseMove 只更新目标值，真正下发最多 30fps，且值不变不发。
+        cursorPush_.setInterval(33);
+        QObject::connect(&cursorPush_, &QTimer::timeout, this, &TermView::pushCursor);
+        cursorPush_.start();
 
         webPoll_.setInterval(120);
         QObject::connect(&webPoll_, &QTimer::timeout, this, &TermView::pollWebState);
@@ -1425,7 +1943,6 @@ public:
     void layoutLayers()
     {
         if (webL2d_) webL2d_->setGeometry(rect());
-        if (overlay_) overlay_->setGeometry(rect());
     }
 
     void setL2dState(const QString &name)
@@ -1448,9 +1965,322 @@ public:
     }
     bool l2dEnabled() const { return webMode_ || (l2d_ && l2d_->enabled()); }
 
-    QJsonObject termPayload() const
+    // ===================== 多标签 / 分屏（照 Konsole 的语义） =====================
+    // 结构：tabs_ 每项一棵分屏树（PaneNode）；叶子指向一个 Pane（一个 Terminal/PTY）。
+    // 全部靠页面绘制：C++ 只算矩形，把 scene 推给页面（背景和立绘始终整窗，不参与切分）。
+    struct ToolButton { QString id; QString label; QRect rect; };
+
+    struct Pane {
+        int id = 0;
+        Terminal *term = nullptr;
+        QRect rect;            // 终端内容区
+        QRect headerRect;      // 分屏时的窗格标题条（Konsole 的 TerminalHeaderBar）
+        QVector<ToolButton> headerButtons;
+        QString headerTitle;
+    };
+    struct PaneNode {
+        bool leaf = true;
+        int paneId = -1;
+        Qt::Orientation orient = Qt::Horizontal;   // Horizontal = 左右分屏
+        qreal ratio = 0.5;
+        PaneNode *a = nullptr, *b = nullptr;
+    };
+    struct TabInfo {
+        PaneNode *root = nullptr;
+        int activePane = -1;
+        QString title;                 // 标签自己的标题（空 = 用活动窗格的 shell 标题）
+        QString state;                 // idle/working/thinking/done；空 = 未连接
+    };
+
+    static const int kTabBarH = 28;
+    static const int kGap = 4;
+    static const int kToolbarH = 30;
+    static const int kPaneHeaderH = 22;
+
+    // 页面画布用 CSS 像素，Qt 窗口坐标是设备像素；150% 缩放下两者差 1.5 倍，
+    // 所以布局内部按设备像素算，推给页面时再除回来。
+    qreal dpr_ = 1.0;
+    int dpx(qreal css) const { return qMax(1, qRound(css * dpr_)); }
+    QJsonArray rj(const QRect &r) const
     {
-        const Screen &s = term->parser.screen;
+        const qreal d = dpr_ > 0 ? dpr_ : 1.0;
+        return QJsonArray{qRound(r.x() / d), qRound(r.y() / d),
+                          qRound((r.x() + r.width()) / d) - qRound(r.x() / d),
+                          qRound((r.y() + r.height()) / d) - qRound(r.y() / d)};
+    }
+
+    QVector<ToolButton> toolbarButtons_;
+
+    QHash<int, Pane *> panes_;
+    QVector<TabInfo> tabs_;
+    int activeTab_ = 0;
+    int maximizedPane_ = -1;       // 最大化中的窗格（-1 = 正常分屏）
+    int nextPaneId_ = 1;
+    QString stateDir_;
+    QString shellOpt_;
+    bool remoteMode_ = false;          // 管理员分裂模式：shell 由 High host 起，帧里带 pane id
+    QString remotePipe_;               // 分裂模式的管道名
+    bool sceneDirty_ = true;
+    QByteArray lastScene_;
+    QVector<QPair<QRect, PaneNode *>> separators_;
+    QVector<QRect> tabRects_, tabCloseRects_;
+    QRect newTabRect_;
+    PaneNode *dragSep_ = nullptr;
+    QRect dragSepRect_;
+
+    // shell 常把标题设成可执行文件路径（powershell.exe 之类），标签上显示成 donsole 更友好
+    static QString friendlyTitle(const QString &raw)
+    {
+        const QString s = raw.trimmed();
+        if (s.isEmpty()) return QStringLiteral("donsole");
+        const QString base = QFileInfo(s).fileName();
+        const QString lower = base.toLower();
+        if (lower.isEmpty() || lower == QLatin1String("powershell.exe") || lower == QLatin1String("pwsh.exe")
+            || lower == QLatin1String("cmd.exe") || lower == QLatin1String("bash.exe")
+            || lower == QLatin1String("bash") || lower == QLatin1String("powershell"))
+            return QStringLiteral("donsole");
+        return base;
+    }
+
+    Terminal *activeTerm() const
+    {
+        const int id = activePaneId();
+        if (Pane *p = panes_.value(id)) return p->term;
+        return term;
+    }
+
+    Terminal *termById(int id) const
+    {
+        Pane *p = panes_.value(id);
+        return p ? p->term : nullptr;
+    }
+
+    int activePaneId() const
+    {
+        if (activeTab_ >= 0 && activeTab_ < tabs_.size()) return tabs_[activeTab_].activePane;
+        return -1;
+    }
+
+    static PaneNode *newLeaf(int id)
+    {
+        auto *n = new PaneNode;
+        n->leaf = true;
+        n->paneId = id;
+        return n;
+    }
+
+    static void freeTree(PaneNode *n)
+    {
+        if (!n) return;
+        if (!n->leaf) { freeTree(n->a); freeTree(n->b); }
+        delete n;
+    }
+
+    static void collectLeaves(PaneNode *n, QVector<int> *out)
+    {
+        if (!n) return;
+        if (n->leaf) { out->append(n->paneId); return; }
+        collectLeaves(n->a, out);
+        collectLeaves(n->b, out);
+    }
+
+    static PaneNode *findParentOfNode(PaneNode *n, PaneNode *target)
+    {
+        if (!n || n->leaf) return nullptr;
+        if (n->a == target || n->b == target) return n;
+        if (PaneNode *r = findParentOfNode(n->a, target)) return r;
+        return findParentOfNode(n->b, target);
+    }
+
+    static PaneNode *findLeaf(PaneNode *n, int paneId)
+    {
+        if (!n) return nullptr;
+        if (n->leaf) return n->paneId == paneId ? n : nullptr;
+        if (PaneNode *r = findLeaf(n->a, paneId)) return r;
+        return findLeaf(n->b, paneId);
+    }
+
+    void hint(const QString &text)
+    {
+        QToolTip::showText(mapToGlobal(QPoint(width() / 2, dpx(kToolbarH) + (tabs_.size() > 1 ? dpx(kTabBarH) : 0) + dpx(8))),
+                           text, this, QRect(), 2500);
+    }
+
+    void initPanes(const QString &stateDir, const QString &shellOpt, bool remote,
+                   const QString &remotePipe = QString())
+    {
+        stateDir_ = stateDir;
+        shellOpt_ = shellOpt;
+        remoteMode_ = remote;
+        remotePipe_ = remotePipe;
+        auto *p = new Pane;
+        p->id = nextPaneId_++;
+        p->term = term;
+        panes_.insert(p->id, p);
+        if (term) {
+            connect(term, &Terminal::updated, this, [this] { sceneDirty_ = true; });
+        }
+        TabInfo t;
+        t.root = newLeaf(p->id);
+        t.activePane = p->id;
+        tabs_.append(t);
+        activeTab_ = 0;
+        relayout();
+        pushScene(true);
+    }
+
+    Pane *createPane()
+    {
+        if (stateDir_.isEmpty()) return nullptr;
+        auto *t = new Terminal(this);
+        if (remoteMode_ && !remotePipe_.isEmpty()) {
+            // 管理员分裂模式：新窗格的 shell 由 High host 起，帧里带 pane id 路由
+            t->setRemotePipe(remotePipe_);
+            t->setRemotePane(nextPaneId_);
+        }
+        if (!t->start(stateDir_, shellOpt_)) { delete t; return nullptr; }
+        DONLOG("donsole-t: createPane id=%d remote=%d pipe=%s\n", nextPaneId_,
+               remoteMode_ ? 1 : 0, qPrintable(remotePipe_));
+        auto *p = new Pane;
+        p->id = nextPaneId_++;
+        p->term = t;
+        panes_.insert(p->id, p);
+        const int pid = p->id;
+        connect(t, &Terminal::updated, this, [this] { sceneDirty_ = true; });
+        connect(t, &Terminal::exited, this, [this, pid] {
+            QTimer::singleShot(0, this, [this, pid] { closePaneById(pid); });
+        });
+        return p;
+    }
+
+    void computeNode(PaneNode *n, const QRect &r, bool splitTab)
+    {
+        if (!n) return;
+        const int gap = dpx(kGap);
+        const int hdrH = dpx(kPaneHeaderH);
+        if (n->leaf) {
+            Pane *p = panes_.value(n->paneId);
+            if (!p) return;
+            if (maximizedPane_ >= 0 && n->paneId != maximizedPane_) { p->rect = QRect(); return; }
+            if (splitTab) {
+                // 分屏时每个窗格带一条标题条（Konsole 的 TerminalHeaderBar）
+                p->headerRect = QRect(r.x(), r.y(), r.width(), hdrH);
+                p->rect = QRect(r.x(), r.y() + hdrH, r.width(), qMax(1, r.height() - hdrH));
+            } else {
+                p->rect = r;
+            }
+            return;
+        }
+        if (maximizedPane_ >= 0) {
+            // 最大化：比例不动，只让目标窗格占满
+            computeNode(n->a, r, splitTab);
+            computeNode(n->b, r, splitTab);
+            return;
+        }
+        if (n->orient == Qt::Horizontal) {
+            int w = int((r.width() - gap) * n->ratio);
+            w = qBound(80, w, qMax(80, r.width() - gap - 80));
+            computeNode(n->a, QRect(r.x(), r.y(), w, r.height()), splitTab);
+            separators_.append(qMakePair(QRect(r.x() + w, r.y(), gap, r.height()), n));
+            computeNode(n->b, QRect(r.x() + w + gap, r.y(), r.width() - w - gap, r.height()), splitTab);
+        } else {
+            int h = int((r.height() - gap) * n->ratio);
+            h = qBound(60, h, qMax(60, r.height() - gap - 60));
+            computeNode(n->a, QRect(r.x(), r.y(), r.width(), h), splitTab);
+            separators_.append(qMakePair(QRect(r.x(), r.y() + h, r.width(), gap), n));
+            computeNode(n->b, QRect(r.x(), r.y() + h + gap, r.width(), r.height() - h - gap), splitTab);
+        }
+    }
+
+    QRect subtreeRect(PaneNode *n) const
+    {
+        if (!n) return QRect();
+        if (n->leaf) {
+            Pane *p = panes_.value(n->paneId);
+            return p ? p->rect : QRect();
+        }
+        return subtreeRect(n->a).united(subtreeRect(n->b));
+    }
+
+    void layoutToolbar()
+    {
+        toolbarButtons_.clear();
+        const struct { const char *id; const char *label; int w; } defs[] = {
+            {"newtab", "新建标签页", 100},
+            {"split", "拆分视图 \u25BE", 108},
+            {"copy", "复制", 56},
+            {"paste", "粘贴", 56},
+            {"settings", "设置", 52},
+        };
+        int x = 8;                     // CSS 像素累加，最后再按 DPI 放大
+        for (const auto &d : defs) {
+            const QRect r(dpx(x), dpx(3), dpx(d.w), dpx(kToolbarH - 6));
+            toolbarButtons_.append(ToolButton{QString::fromUtf8(d.id), QString::fromUtf8(d.label), r});
+            x += d.w + 6;
+        }
+    }
+
+    void layoutPaneHeader(Pane *p)
+    {
+        p->headerButtons.clear();
+        if (p->headerRect.isEmpty()) return;
+        int bx = p->headerRect.x() + p->headerRect.width() - dpx(4);
+        const char *ids[] = {"close", "max", "move"};   // 从右往左
+        for (const char *id : ids) {
+            bx -= dpx(20);
+            p->headerButtons.append(ToolButton{QString::fromUtf8(id), QString(),
+                                               QRect(bx, p->headerRect.y() + dpx(2),
+                                                     dpx(20), dpx(kPaneHeaderH - 4))});
+            bx -= dpx(2);
+        }
+        p->headerTitle = friendlyTitle(p->term ? p->term->title : QString());
+    }
+
+    void relayout()
+    {
+        separators_.clear();
+        tabRects_.clear();
+        tabCloseRects_.clear();
+        newTabRect_ = QRect();
+        for (auto *p : panes_) { p->rect = QRect(); p->headerRect = QRect(); p->headerButtons.clear(); }
+        layoutToolbar();
+
+        int top = dpx(kToolbarH);
+        const bool showBar = tabs_.size() > 1;
+        if (showBar) {
+            int x = dpx(4);
+            const int w = dpx(220);            // 放得下 "● Donsole-对话标题"
+            for (int i = 0; i < tabs_.size(); ++i) {
+                tabRects_.append(QRect(x, top + dpx(3), w, dpx(kTabBarH - 6)));
+                tabCloseRects_.append(QRect(x + w - dpx(20), top + dpx(7), dpx(14), dpx(14)));
+                x += w + dpx(2);
+            }
+            newTabRect_ = QRect(x + dpx(4), top + dpx(3), dpx(kTabBarH - 6), dpx(kTabBarH - 6));
+            top += dpx(kTabBarH);
+        }
+        const QRect area(0, top, width(), qMax(1, height() - top));
+        const bool splitTab = activeTab_ >= 0 && activeTab_ < tabs_.size()
+                              && tabs_[activeTab_].root && !tabs_[activeTab_].root->leaf;
+        if (maximizedPane_ >= 0 && (!splitTab || !findLeaf(tabs_[activeTab_].root, maximizedPane_)))
+            maximizedPane_ = -1;
+        if (activeTab_ >= 0 && activeTab_ < tabs_.size()) computeNode(tabs_[activeTab_].root, area, splitTab);
+        for (auto *p : panes_) layoutPaneHeader(p);
+
+        const int cw = qMax(1, int(cw_)), ch = qMax(1, int(ch_));
+        for (auto *p : panes_) {
+            if (p->rect.isEmpty() || !p->term) continue;
+            p->term->resizeTo(qMax(2, p->rect.height() / ch), qMax(4, p->rect.width() / cw));
+        }
+        updateTitle();      // 标签数量变化会改变窗口标题（多标签=Donsole，单标签=会话标题）
+        sceneDirty_ = true;
+    }
+
+    QJsonObject termPayloadFor(Terminal *t, bool withUiState) const
+    {
+        QJsonObject o;
+        if (!t) return o;
+        const qreal d = dpr_ > 0 ? dpr_ : 1.0;
+        const Screen &s = t->parser.screen;
         QJsonArray lines, colors;
         for (int r = 0; r < s.rows; ++r) {
             QString line;
@@ -1459,50 +2289,512 @@ public:
                 line += QString::fromUcs4(&cell.ch, 1);
                 if (cellWidth(cell.ch) == 2) {
                     // 宽字符占两格：补空格，保证页面里「字符下标 == 单元格列号」
-                    // （着色层按列号取字符，不补就会叠字/画方框）
                     line += QLatin1Char(' ');
                     ++c;
                 }
                 const int fg = cell.fg ? int(cell.fg) : 0;
                 const int bg = cell.bg ? int(cell.bg) : 0;
-                if (fg || bg || cell.bold) {
-                    QJsonArray item{r, c, fg, bg, cell.bold ? 1 : 0};
-                    colors.append(item);
-                }
+                if (fg || bg || cell.bold) colors.append(QJsonArray{r, c, fg, bg, cell.bold ? 1 : 0});
             }
             lines.append(line);
         }
-        QJsonObject o{
+        o = QJsonObject{
             {QStringLiteral("rows"), s.rows},
             {QStringLiteral("cols"), s.cols},
-            {QStringLiteral("cw"), cw_},
-            {QStringLiteral("ch"), ch_},
+            {QStringLiteral("cw"), cw_ / d},
+            {QStringLiteral("ch"), ch_ / d},
             {QStringLiteral("font"), termFont.family()},
-            {QStringLiteral("size"), ch_ * 0.82},
+            {QStringLiteral("size"), ch_ * 0.82 / d},
             {QStringLiteral("fg"), uiSettings.termFg},
-            {QStringLiteral("glass"), uiSettings.termGlass},
+            {QStringLiteral("weight"), termFont.weight()},
+            {QStringLiteral("shadow"), uiSettings.termShadow},
+            {QStringLiteral("shadowStrength"), uiSettings.termShadowStrength},
             {QStringLiteral("lines"), lines},
             {QStringLiteral("colors"), colors},
             {QStringLiteral("cur"), QJsonArray{s.cc, s.cr, s.cursorVisible ? 1 : 0}},
-            {QStringLiteral("sel"), hasSel_
-                 ? QJsonArray{selStart_.y(), selStart_.x(), selEnd_.y(), selEnd_.x()}
-                 : QJsonArray{}},
         };
+        if (withUiState) {
+            o.insert(QStringLiteral("sel"), hasSel_
+                 ? QJsonArray{selStart_.y(), selStart_.x(), selEnd_.y(), selEnd_.x()}
+                 : QJsonArray{});
+            o.insert(QStringLiteral("pre"), preedit_.isEmpty()
+                 ? QJsonValue()
+                 : QJsonValue(QJsonObject{{QStringLiteral("t"), preedit_},
+                                          {QStringLiteral("c"), s.cc},
+                                          {QStringLiteral("r"), s.cr}}));
+        }
         return o;
     }
 
-    void pushTerm()
+    QJsonObject termPayload() const { return termPayloadFor(activeTerm(), true); }
+
+    QJsonObject sceneJson()
     {
-        if (!webMode_ || !webL2d_ || !term) return;
-        const QJsonObject o = termPayload();
+        QJsonArray tabs;
+        for (int i = 0; i < tabs_.size(); ++i) {
+            const TabInfo &t = tabs_[i];
+            const QString title = tabTitle(t);
+            QJsonArray r;
+            if (i < tabRects_.size()) r = rj(tabRects_[i]);
+            QJsonArray cr;
+            if (i < tabCloseRects_.size()) cr = rj(tabCloseRects_[i]);
+            const QString offlineState = t.state.isEmpty() && t.title.isEmpty() ? QStringLiteral("offline")
+                                                                               : (t.state.isEmpty() ? QStringLiteral("idle") : t.state);
+            tabs.append(QJsonObject{{QStringLiteral("title"), t.title},     // API 给的对话标题（空 = 还没绑定会话）
+                                    {QStringLiteral("label"), title},
+                                    {QStringLiteral("state"), offlineState},
+                                    {QStringLiteral("mark"), tabMark(offlineState, spinnerFrame_)},
+                                    {QStringLiteral("active"), i == activeTab_},
+                                    {QStringLiteral("rect"), r},
+                                    {QStringLiteral("close"), cr}});
+        }
+        QJsonArray panes;
+        if (activeTab_ >= 0 && activeTab_ < tabs_.size()) {
+            QVector<int> ids;
+            collectLeaves(tabs_[activeTab_].root, &ids);
+            for (int id : ids) {
+                Pane *p = panes_.value(id);
+                if (!p || p->rect.isEmpty()) continue;
+                QJsonArray hr, hb;
+                if (!p->headerRect.isEmpty()) hr = rj(p->headerRect);
+                for (const auto &b : p->headerButtons)
+                    hb.append(QJsonObject{{QStringLiteral("id"), b.id},
+                                          {QStringLiteral("rect"), rj(b.rect)}});
+                panes.append(QJsonObject{
+                    {QStringLiteral("id"), id},
+                    {QStringLiteral("rect"), rj(p->rect)},
+                    {QStringLiteral("header"), hr},
+                    {QStringLiteral("htitle"), p->headerTitle},
+                    {QStringLiteral("hbtns"), hb},
+                    {QStringLiteral("max"), id == maximizedPane_},
+                    {QStringLiteral("active"), id == tabs_[activeTab_].activePane},
+                    {QStringLiteral("term"), termPayloadFor(p->term, id == tabs_[activeTab_].activePane)}});
+            }
+        }
+        QJsonArray seps;
+        for (const auto &s : separators_) seps.append(rj(s.first));
+        QJsonArray nt;
+        if (!newTabRect_.isEmpty()) nt = rj(newTabRect_);
+        QJsonArray tb;
+        for (const auto &b : toolbarButtons_)
+            tb.append(QJsonObject{{QStringLiteral("id"), b.id},
+                                  {QStringLiteral("label"), b.label},
+                                  {QStringLiteral("rect"), rj(b.rect)}});
+        return QJsonObject{{QStringLiteral("tabBar"), tabs_.size() > 1 ? kTabBarH : 0},
+                           {QStringLiteral("toolbarH"), kToolbarH},
+                           {QStringLiteral("toolbar"), tb},
+                           {QStringLiteral("tabs"), tabs},
+                           {QStringLiteral("activeTab"), activeTab_},
+                           {QStringLiteral("panes"), panes},
+                           {QStringLiteral("seps"), seps},
+                           {QStringLiteral("newTab"), nt}};
+    }
+
+    // Qt 的逻辑像素和页面 CSS 像素通常 1:1；用页面自报的 innerWidth 反推，
+    // 万一不是（远程会话/特殊缩放），场景坐标也能对齐。
+    void syncPageMetrics()
+    {
+        if (!webL2d_) return;
+        QWebEngineView *web = webL2d_;
+        web->page()->runJavaScript(
+            QStringLiteral("(function(){return JSON.stringify([window.innerWidth, window.innerHeight]);})()"),
+            [this, web](const QVariant &v) {
+                if (!web || web != webL2d_) return;
+                const QJsonArray a = QJsonDocument::fromJson(v.toString().toUtf8()).array();
+                const qreal innerW = a.at(0).toDouble();
+                if (innerW > 1 && width() > 1) {
+                    const qreal d = width() / innerW;
+                    if (d > 0.2 && d < 5.0) dpr_ = d;
+                }
+                relayout();
+                pushScene(true);
+            });
+    }
+
+    void pushScene(bool force = false)
+    {
+        if (!webMode_ || !webL2d_) return;
+        if (!force && !sceneDirty_) return;
+        sceneDirty_ = false;
+        const QJsonObject o = sceneJson();
+        const QByteArray json = QJsonDocument(o).toJson(QJsonDocument::Compact);
+        if (!force && json == lastScene_) return;   // 内容没变不重画页面（防闪）
+        lastScene_ = json;
         webL2d_->page()->runJavaScript(
-            QStringLiteral("window.donsole && window.donsole.setTerm(%1)")
-                .arg(QString::fromUtf8(QJsonDocument(o).toJson(QJsonDocument::Compact))));
+            QStringLiteral("window.donsole && window.donsole.setScene(%1)")
+                .arg(QString::fromUtf8(json)));
+    }
+
+    // 在活动窗格上分屏；existingPaneId > 0 表示复用别的标签页里已有的 session
+    void splitActiveWith(Qt::Orientation orient, int existingPaneId = -1)
+    {
+        if (remoteMode_ && remotePipe_.isEmpty()) { hint(QStringLiteral("管理员模式下 pty host 不可用，无法新建窗格")); return; }
+        const int id = activePaneId();
+        if (id < 0 || activeTab_ < 0 || activeTab_ >= tabs_.size()) return;
+        TabInfo &tab = tabs_[activeTab_];
+        PaneNode *leaf = findLeaf(tab.root, id);
+        if (!leaf) return;
+        PaneNode *parent = (tab.root == leaf) ? nullptr : findParentOfNode(tab.root, leaf);
+        Pane *np = (existingPaneId > 0) ? panes_.value(existingPaneId) : createPane();
+        if (!np) { hint(QStringLiteral("新终端启动失败")); return; }
+        auto *node = new PaneNode;
+        node->leaf = false;
+        node->orient = orient;
+        node->a = leaf;
+        node->b = newLeaf(np->id);
+        if (!parent) tab.root = node;
+        else if (parent->a == leaf) parent->a = node;
+        else parent->b = node;
+        tab.activePane = np->id;
+        relayout();
+        pushScene(true);
+    }
+
+    void splitActive(Qt::Orientation orient) { splitActiveWith(orient); }
+
+    // 自动：窗格偏宽就左右分，偏高就上下分
+    static Qt::Orientation autoOrientation(const QRect &r)
+    {
+        return (r.width() >= r.height()) ? Qt::Horizontal : Qt::Vertical;
+    }
+
+    void splitAuto()
+    {
+        Pane *p = panes_.value(activePaneId());
+        splitActive(autoOrientation(p ? p->rect : QRect(0, 0, width(), height())));
+    }
+
+    // 把下一个标签页的 session 拉进当前标签页做分屏（Konsole 的“与后一个标签页一组”）
+    void splitWithNextTab(Qt::Orientation orient)
+    {
+        if (remoteMode_ && remotePipe_.isEmpty()) { hint(QStringLiteral("管理员模式下 pty host 不可用，无法新建窗格")); return; }
+        if (activeTab_ + 1 >= tabs_.size()) { hint(QStringLiteral("没有下一个标签页可以并入")); return; }
+        QVector<int> nids;
+        collectLeaves(tabs_[activeTab_ + 1].root, &nids);
+        if (nids.size() != 1) { hint(QStringLiteral("下一个标签页里有多个窗格，先别这样并")); return; }
+        const int pid = nids.first();
+        freeTree(tabs_[activeTab_ + 1].root);
+        tabs_.remove(activeTab_ + 1);
+        splitActiveWith(orient, pid);
+    }
+
+    void splitWithNextTabAuto()
+    {
+        if (activeTab_ + 1 >= tabs_.size()) { hint(QStringLiteral("没有下一个标签页可以并入")); return; }
+        Pane *p = panes_.value(activePaneId());
+        splitWithNextTab(autoOrientation(p ? p->rect : QRect(0, 0, width(), height())));
+    }
+
+    // 取消分组：把当前窗格从分屏里摘出来，单独放一个新标签页（与“与后一个标签页一组”互逆）
+    void ungroupActivePane()
+    {
+        const int id = activePaneId();
+        if (id < 0 || activeTab_ < 0 || activeTab_ >= tabs_.size()) return;
+        TabInfo &tab = tabs_[activeTab_];
+        if (!tab.root || tab.root->leaf) { hint(QStringLiteral("当前没有分屏分组")); return; }
+        PaneNode *leaf = findLeaf(tab.root, id);
+        if (!leaf) return;
+        PaneNode *parent = findParentOfNode(tab.root, leaf);
+        if (!parent) return;
+        PaneNode *other = (parent->a == leaf) ? parent->b : parent->a;
+        PaneNode *gp = findParentOfNode(tab.root, parent);
+        if (!gp) tab.root = other;
+        else if (gp->a == parent) gp->a = other;
+        else gp->b = other;
+        delete leaf;
+        delete parent;
+        QVector<int> ids;
+        collectLeaves(tab.root, &ids);
+        if (!ids.isEmpty() && !ids.contains(tab.activePane)) tab.activePane = ids.first();
+
+        // 摘出来的窗格单独成一个标签页，放在当前标签页后面
+        TabInfo nt;
+        nt.root = newLeaf(id);
+        nt.activePane = id;
+        tabs_.insert(activeTab_ + 1, nt);
+        activeTab_ = activeTab_ + 1;
+        syncActiveTabState();
+        relayout();
+        pushScene(true);
+    }
+
+    // 工具栏/右键菜单里的“拆分视图”下拉（Konsole 风格）
+    void showSplitMenu()
+    {
+        QMenu menu(this);
+        QAction *lr = menu.addAction(QStringLiteral("左右分屏"));
+        lr->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+O")));
+        QAction *tb = menu.addAction(QStringLiteral("上下分屏"));
+        tb->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+E")));
+        QAction *au = menu.addAction(QStringLiteral("自动分屏"));
+        menu.addSeparator();
+        QAction *g1 = menu.addAction(QStringLiteral("左右分屏（与后一个标签页一组）"));
+        QAction *g2 = menu.addAction(QStringLiteral("上下分屏（与后一个标签页一组）"));
+        QAction *g3 = menu.addAction(QStringLiteral("自动分屏（与后一个标签页一组）"));
+        const bool canGroup = activeTab_ + 1 < tabs_.size();
+        g1->setEnabled(canGroup);
+        g2->setEnabled(canGroup);
+        g3->setEnabled(canGroup);
+        menu.addSeparator();
+        QAction *ungroup = menu.addAction(QStringLiteral("取消分组（当前窗格移到新标签页）"));
+        const bool grouped = activeTab_ >= 0 && activeTab_ < tabs_.size()
+                             && tabs_[activeTab_].root && !tabs_[activeTab_].root->leaf;
+        ungroup->setEnabled(grouped);
+        QAction *chosen = menu.exec(QCursor::pos());
+        if (!chosen) return;
+        if (chosen == lr) splitActive(Qt::Horizontal);
+        else if (chosen == tb) splitActive(Qt::Vertical);
+        else if (chosen == au) splitAuto();
+        else if (chosen == g1) splitWithNextTab(Qt::Horizontal);
+        else if (chosen == g2) splitWithNextTab(Qt::Vertical);
+        else if (chosen == g3) splitWithNextTabAuto();
+        else if (chosen == ungroup) ungroupActivePane();
+    }
+
+    void toolbarAction(const QString &id)
+    {
+        if (id == QLatin1String("newtab")) newTab();
+        else if (id == QLatin1String("split")) showSplitMenu();
+        else if (id == QLatin1String("copy")) copySelection();
+        else if (id == QLatin1String("paste")) pasteClipboard();
+        else if (id == QLatin1String("settings")) openSettings();
+    }
+
+    void newTab()
+    {
+        if (remoteMode_ && remotePipe_.isEmpty()) { hint(QStringLiteral("管理员模式下 pty host 不可用，无法新建窗格")); return; }
+        Pane *p = createPane();
+        if (!p) { hint(QStringLiteral("新终端启动失败")); return; }
+        TabInfo t;
+        t.root = newLeaf(p->id);
+        t.activePane = p->id;
+        tabs_.append(t);
+        activeTab_ = tabs_.size() - 1;
+        syncActiveTabState();
+        relayout();
+        pushScene(true);
+    }
+
+    void closePaneById(int id)
+    {
+        if (!panes_.contains(id)) return;
+        if (panes_.size() <= 1) return;   // 至少留一个窗格
+        int tabIdx = -1;
+        for (int i = 0; i < tabs_.size(); ++i) {
+            if (findLeaf(tabs_[i].root, id)) { tabIdx = i; break; }
+        }
+        if (tabIdx < 0) return;
+        TabInfo &tab = tabs_[tabIdx];
+        PaneNode *leaf = findLeaf(tab.root, id);
+        Pane *p = panes_.take(id);
+        if (p) { if (p->term && p->term != term) p->term->deleteLater(); delete p; }
+
+        if (tab.root == leaf) {
+            freeTree(tab.root);
+            tab.root = nullptr;
+            tabs_.remove(tabIdx);
+            activeTab_ = qBound(0, qMin(activeTab_, tabs_.size() - 1), qMax(0, tabs_.size() - 1));
+        } else {
+            PaneNode *parent = findParentOfNode(tab.root, leaf);
+            if (parent) {
+                PaneNode *other = (parent->a == leaf) ? parent->b : parent->a;
+                PaneNode *gp = findParentOfNode(tab.root, parent);
+                if (!gp) tab.root = other;
+                else if (gp->a == parent) gp->a = other;
+                else gp->b = other;
+                delete leaf;
+                delete parent;
+            }
+            QVector<int> ids;
+            collectLeaves(tab.root, &ids);
+            if (!ids.isEmpty() && !ids.contains(tab.activePane)) tab.activePane = ids.first();
+        }
+        if (tabs_.isEmpty()) return;   // 不应该发生（上面限制了 pane 数 > 1）
+        relayout();
+        pushScene(true);
+    }
+
+    void closeActivePane(bool confirm = true)
+    {
+        const int id = activePaneId();
+        if (id < 0) return;
+        if (panes_.size() <= 1) {
+            if (confirm) {
+                QMessageBox box(QMessageBox::Question, QStringLiteral("donsole"),
+                                QStringLiteral("这是最后一个终端，关闭窗口并退出？"),
+                                QMessageBox::NoButton, this);
+                QAbstractButton *win = box.addButton(QStringLiteral("关闭窗口"), QMessageBox::AcceptRole);
+                box.addButton(QStringLiteral("取消"), QMessageBox::RejectRole);
+                box.exec();
+                if (box.clickedButton() != win) return;
+            }
+            qApp->quit();
+            return;
+        }
+        const bool singleInTab = (activeTab_ >= 0 && activeTab_ < tabs_.size()
+                                  && tabs_[activeTab_].root && tabs_[activeTab_].root->leaf
+                                  && tabs_[activeTab_].root->paneId == id);
+        if (confirm) {
+            const QString text = singleInTab
+                ? QStringLiteral("关闭标签页「%1」？里面的终端会被结束。").arg(tabTitle(tabs_[activeTab_]))
+                : QStringLiteral("关闭当前窗格？里面的终端会被结束。");
+            if (QMessageBox::question(this, QStringLiteral("donsole"), text,
+                                      QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+                return;
+        }
+        closePaneById(id);
+    }
+
+    void closeEvent(QCloseEvent *e) override
+    {
+        if (panes_.size() <= 1) { e->accept(); return; }
+        QMessageBox box(QMessageBox::Question, QStringLiteral("donsole"),
+                        QStringLiteral("此窗口中有 %1 个打开的终端，您确定要退出吗？")
+                            .arg(panes_.size()),
+                        QMessageBox::NoButton, this);
+        QAbstractButton *all = box.addButton(QStringLiteral("关闭窗口"), QMessageBox::AcceptRole);
+        QAbstractButton *tab = box.addButton(QStringLiteral("关闭当前标签页"), QMessageBox::ActionRole);
+        box.addButton(QStringLiteral("取消"), QMessageBox::RejectRole);
+        box.exec();
+        if (box.clickedButton() == all) { e->accept(); return; }
+        if (box.clickedButton() == tab) closeActivePane(true);
+        e->ignore();
+    }
+
+    void setActivePaneTitle(const QString &name)
+    {
+        if (activeTab_ < 0 || activeTab_ >= tabs_.size()) return;
+        // 标签标题挂在标签上（不跟着分屏的活动窗格跑），空串表示回退到 shell 标题
+        tabs_[activeTab_].title = name.trimmed();
+        sceneDirty_ = true;
+        pushScene(true);
+    }
+
+    QString tabTitle(const TabInfo &t) const
+    {
+        if (!t.title.isEmpty()) return t.title;
+        Pane *p = panes_.value(t.activePane);
+        return friendlyTitle(p && p->term ? p->term->title : QString());
+    }
+
+    // 给 API 用的窗格/标签快照
+    QJsonObject panesInfo() const
+    {
+        QJsonArray tabs;
+        for (int i = 0; i < tabs_.size(); ++i) {
+            tabs.append(QJsonObject{{QStringLiteral("title"), tabTitle(tabs_[i])},
+                                    {QStringLiteral("active"), i == activeTab_}});
+        }
+        QJsonArray panes;
+        if (activeTab_ >= 0 && activeTab_ < tabs_.size()) {
+            QVector<int> ids;
+            collectLeaves(tabs_[activeTab_].root, &ids);
+            for (int id : ids) {
+                Pane *p = panes_.value(id);
+                if (!p) continue;
+                panes.append(QJsonObject{
+                    {QStringLiteral("id"), id},
+                    {QStringLiteral("active"), id == tabs_[activeTab_].activePane},
+                    {QStringLiteral("header"), QJsonArray{p->headerRect.x(), p->headerRect.y(),
+                                                          p->headerRect.width(), p->headerRect.height()}},
+                    {QStringLiteral("rect"), QJsonArray{p->rect.x(), p->rect.y(),
+                                                        p->rect.width(), p->rect.height()}}});
+            }
+        }
+        return QJsonObject{{QStringLiteral("tabs"), tabs},
+                           {QStringLiteral("activeTab"), activeTab_},
+                           {QStringLiteral("panes"), panes},
+                           {QStringLiteral("remote"), remoteMode_}};
+    }
+
+    void switchTab(int delta)
+    {
+        if (tabs_.size() < 2) return;
+        activeTab_ = (activeTab_ + delta + tabs_.size()) % tabs_.size();
+        syncActiveTabState();
+        relayout();
+        pushScene(true);
+    }
+
+    void focusPane(int delta)
+    {
+        if (activeTab_ < 0 || activeTab_ >= tabs_.size()) return;
+        QVector<int> ids;
+        collectLeaves(tabs_[activeTab_].root, &ids);
+        if (ids.size() < 2) return;
+        int idx = ids.indexOf(tabs_[activeTab_].activePane);
+        idx = (idx + delta + ids.size()) % ids.size();
+        tabs_[activeTab_].activePane = ids[idx];
+        relayout();
+        pushScene(true);
+    }
+
+    void toggleMaximizePane(int id)
+    {
+        const bool splitTab = activeTab_ >= 0 && activeTab_ < tabs_.size()
+                              && tabs_[activeTab_].root && !tabs_[activeTab_].root->leaf;
+        if (!splitTab) { hint(QStringLiteral("先分屏才能最大化窗格")); return; }
+        maximizedPane_ = (maximizedPane_ == id) ? -1 : id;
+        if (maximizedPane_ >= 0) tabs_[activeTab_].activePane = id;
+        relayout();
+        pushScene(true);
+    }
+
+    void activatePane(int id)
+    {
+        if (activeTab_ < 0 || activeTab_ >= tabs_.size()) return;
+        if (!findLeaf(tabs_[activeTab_].root, id)) return;
+        tabs_[activeTab_].activePane = id;
+        relayout();
+        pushScene(true);
+    }
+
+    int paneAt(const QPoint &pt) const
+    {
+        if (activeTab_ < 0 || activeTab_ >= tabs_.size()) return -1;
+        QVector<int> ids;
+        collectLeaves(tabs_[activeTab_].root, &ids);
+        for (int id : ids) {
+            Pane *p = panes_.value(id);
+            if (p && p->rect.contains(pt)) return id;
+        }
+        return -1;
+    }
+
+    PaneNode *separatorAt(const QPoint &pt) const
+    {
+        for (const auto &s : separators_)
+            if (s.first.adjusted(-1, -1, 1, 1).contains(pt)) return s.second;
+        return nullptr;
+    }
+
+    int tabAt(const QPoint &pt) const
+    {
+        for (int i = 0; i < tabRects_.size(); ++i)
+            if (tabRects_[i].contains(pt)) return i;
+        return -1;
+    }
+
+    QPoint cellAtInPane(const QPoint &pt, int paneId) const
+    {
+        Pane *p = panes_.value(paneId);
+        if (!p || p->rect.isEmpty() || !p->term) return QPoint(-1, -1);
+        const int c = int((pt.x() - p->rect.x()) / qMax(1.0, cw_));
+        const int r = int((pt.y() - p->rect.y()) / qMax(1.0, ch_));
+        const Screen &s = p->term->parser.screen;
+        return QPoint(qBound(0, c, s.cols - 1), qBound(0, r, s.rows - 1));
     }
 
     void pollWebState()
     {
         if (webStatePath_.isEmpty()) return;
+        const QFileInfo fi(webStatePath_);
+        if (!fi.exists()) return;
+        // 只在 state 文件真的被重写过（mtime 变化）时才应用：否则 API 驱动的状态
+        // （{"op":"session","state":...}）会被同一份旧文件每 120ms 盖回 idle。
+        const QDateTime mtime = fi.lastModified();
+        if (mtime == webStateMtime_) return;
+        webStateMtime_ = mtime;
         QFile f(webStatePath_);
         if (!f.open(QIODevice::ReadOnly)) return;
         const QString s = QString::fromUtf8(f.readAll()).trimmed();
@@ -1510,20 +2802,76 @@ public:
         if (!s.isEmpty() && s != webState_) setL2dState(s);
     }
 
+    // 视线跟随：mouseMove 可能每秒几十上百次，每个事件跑一次 runJavaScript 太重，
+    // 也会让页面不停重绘（失焦时看起来像闪）。这里只记目标值，由 30fps 的定时器
+    // 统一发一次，并且值没变就不发。
     void setL2dCursor(qreal nx, qreal ny)
     {
         if (!webMode_ || !webL2d_) return;
+        cursorX_ = nx;
+        cursorY_ = ny;
+    }
+
+    void pushCursor()
+    {
+        if (!webMode_ || !webL2d_) return;
+        if (qFuzzyCompare(cursorX_, cursorSentX_) && qFuzzyCompare(cursorY_, cursorSentY_)) return;
+        cursorSentX_ = cursorX_;
+        cursorSentY_ = cursorY_;
         webL2d_->page()->runJavaScript(
             QStringLiteral("window.donsole && window.donsole.setCursor(%1,%2)")
-                .arg(nx, 0, 'f', 3).arg(ny, 0, 'f', 3));
+                .arg(cursorX_, 0, 'f', 3).arg(cursorY_, 0, 'f', 3));
     }
 
     void applyTermStyle()
     {
         if (!webL2d_ || !webMode_) return;
+        // 文字样式：颜色 / 字体族 / 字重 / 阴影（不再有“整屏黑底”那种东西）
         webL2d_->page()->runJavaScript(
-            QStringLiteral("window.donsole && window.donsole.setTermStyle({fg:'%1',glass:%2})")
-                .arg(uiSettings.termFg).arg(uiSettings.termGlass));
+            QStringLiteral("window.donsole && window.donsole.setTermStyle("
+                           "{fg:'%1',font:'%2',weight:%3,shadow:%4,shadowStrength:%5})")
+                .arg(uiSettings.termFg, uiSettings.termFontFamily)
+                .arg(uiSettings.termWeight)
+                .arg(uiSettings.termShadow ? QStringLiteral("true") : QStringLiteral("false"))
+                .arg(uiSettings.termShadowStrength, 0, 'f', 2));
+    }
+
+    // Live2D 模型选择：custom 为空 = 内置大肥鱼（assets/web/model/model.model3.json）。
+    // 只有选择真的变了才下发，避免每次启动都重新加载几十 MB 的模型。
+    void applyL2dModel(const QString &custom, bool force = false)
+    {
+        if (!webL2d_ || !webMode_) return;
+        if (!force && custom == appliedL2dModel_) return;
+        appliedL2dModel_ = custom;
+        QString url;
+        if (custom.isEmpty()) {
+            const QString def = assetsDir + QStringLiteral("/web/model/model.model3.json");
+            url = QFileInfo::exists(def)
+                      ? QUrl::fromLocalFile(def).toString()
+                      : QStringLiteral("model/model.model3.json");   // 页面内的相对默认值
+        } else {
+            url = QUrl::fromLocalFile(custom).toString();
+        }
+        webL2d_->page()->runJavaScript(
+            QStringLiteral("window.donsole && window.donsole.loadModel('%1')").arg(url));
+    }
+
+    // 壁纸 + 染色交给页面画（CSS background-image）。web 模式下 Qt 不再绘制壁纸，
+    // 窗口里只有一个不透明的 Chromium 表面——这是闪屏的根治点。
+    void applyWebBackground()
+    {
+        if (!webL2d_ || !webMode_) return;
+        const QString url = (wallpaperPath_.isEmpty() || wallpaper.isNull())
+            ? QString()
+            : QUrl::fromLocalFile(wallpaperPath_).toString();
+        webL2d_->page()->runJavaScript(
+            QStringLiteral("window.donsole && window.donsole.setBg({url:'%1',opacity:%2,tint:'%3',"
+                           "strength:%4,base:'%5'})")
+                .arg(url)
+                .arg(wallpaperOpacity, 0, 'f', 3)
+                .arg(uiSettings.bgTint)
+                .arg(uiSettings.bgTintStrength, 0, 'f', 3)
+                .arg(baseColor.name()));
     }
 
     void setFontSize(double pt)
@@ -1543,10 +2891,16 @@ public:
         // 背景
         const QString f = s.backgroundFile(assetsDir);
         QPixmap pm;
-        if (!f.isEmpty() && pm.load(f)) wallpaper = pm;
+        if (!f.isEmpty() && pm.load(f)) {
+            wallpaper = pm;
+            wallpaperPath_ = QFileInfo(f).absoluteFilePath();
+        }
         wallpaperOpacity = s.bgOpacity;
+        applyWebBackground();   // web 模式下背景由页面画
 
-        // 字号
+        // 字体族 + 字重（会影响行列尺寸，所以先落到 termFont 再算字号）
+        if (!s.termFontFamily.isEmpty()) termFont.setFamily(s.termFontFamily);
+        termFont.setWeight(s.termWeight >= 600 ? QFont::Bold : QFont::Normal);
         setFontSize(s.fontSize);
         applyTermStyle();
         update();
@@ -1563,10 +2917,9 @@ public:
                     lastLayout_.clear();
                     adjustApply(true);
                 }
-                if (!s.l2dCustom.isEmpty())
-                    webL2d_->page()->runJavaScript(
-                        QStringLiteral("window.donsole && window.donsole.loadModel('%1')")
-                            .arg(QUrl::fromLocalFile(s.l2dCustom).toString()));
+                // 模型选择：空字符串 = 内置大肥鱼。切回内置也要真的把模型换回去，
+                // 否则会停在上一个第三方模型上。
+                applyL2dModel(s.l2dCustom);
             }
         }
         update();
@@ -1628,16 +2981,17 @@ public:
         selStart_ = QPoint(c1, r1);
         selEnd_ = QPoint(c2, r2);
         hasSel_ = true;
-        termDirty_ = true;
+        sceneDirty_ = true;
         update();
     }
 
     QString selectedText() const
     {
-        if (!hasSel_ || !term) return {};
+        Terminal *t = activeTerm();
+        if (!hasSel_ || !t) return {};
         QPoint a = selStart_, b = selEnd_;
         if (a.y() > b.y() || (a.y() == b.y() && a.x() > b.x())) std::swap(a, b);
-        const Screen &s = term->parser.screen;
+        const Screen &s = t->parser.screen;
         QStringList lines;
         for (int r = qMax(0, a.y()); r <= qMin(s.rows - 1, b.y()); ++r) {
             int from = (r == a.y()) ? a.x() : 0;
@@ -1657,11 +3011,13 @@ public:
         return lines.join(QLatin1Char('\n'));
     }
 
+    // 启动时给 shell 一个和窗口匹配的初始大小（标签条还没出来，按整窗算）
     void resizeToCells()
     {
-        int c = qMax(20, int(width() / cw_));
-        int r = qMax(6, int(height() / ch_));
-        term->resizeTo(r, c);
+        const int chrome = dpx(kToolbarH) + (tabs_.size() > 1 ? dpx(kTabBarH) : 0);
+        const int c = qMax(20, int(width() / cw_));
+        const int r = qMax(6, int((height() - chrome) / ch_));
+        if (term) term->resizeTo(r, c);
     }
 
 protected:
@@ -1671,6 +3027,10 @@ protected:
         QRect rect = this->rect();
         p.fillRect(rect, baseColor);
 
+        // web 模式：壁纸、染色、L2D、文字全都由页面负责，Qt 只留底色，
+        // 这样窗口里只有页面一个不透明表面（不再有透明表面和父窗口的合成）。
+        if (webMode_) return;
+
         // —— 与 Konsole 一致：先按 opacity 铺底，再画壁纸（全分辨率 pixmap）
         if (!wallpaper.isNull()) {
             p.setOpacity(wallpaperOpacity);
@@ -1678,7 +3038,6 @@ protected:
             p.setOpacity(1.0);
         }
 
-        // —— L2D 帧图层：壁纸之上、文字之下（web 模式由 QWebEngineView 自己画）
         // 背景染色（类 Win7 玻璃）：可调颜色 + 强度
         if (uiSettings.bgTintStrength > 0.001) {
             QColor tint(uiSettings.bgTint);
@@ -1688,7 +3047,7 @@ protected:
             }
         }
 
-        if (!webMode_ && l2d_) {
+        if (l2d_) {
             if (QPixmap *pm = l2d_->frame()) {
                 if (!pm->isNull()) {
                     const QRectF dst = l2d_->targetRect(rect.size());
@@ -1698,10 +3057,10 @@ protected:
             }
         }
 
-        if (!webMode_) paintForeground(p);
+        paintForeground(p);
     }
 
-    // 文字/选区/光标（web l2d 模式下由 PaintOverlay 调用，保证在 QWebEngineView 之上）
+    // 文字/选区/光标（只在非 web 模式用；web 模式下这些都由页面画布绘制）
     void paintForeground(QPainter &p)
     {
         QRect rect = this->rect();
@@ -1718,7 +3077,7 @@ protected:
                            QColor(120, 170, 255, 90));
         }
 
-        const Screen &s = term->parser.screen;
+        const Screen &s = activeTerm()->parser.screen;
         p.setFont(termFont);
         for (int r = 0; r < s.rows; ++r) {
             const auto &row = s.grid[r];
@@ -1747,16 +3106,17 @@ protected:
             c.setAlpha(160);
             p.fillRect(cur, c);
         }
+        drawPreedit(p);   // 非 web 模式：输入法组合文字直接由 Qt 画在光标处
     }
 
     void inputMethodEvent(QInputMethodEvent *e) override
     {
         const QString commit = e->commitString();
         if (!commit.isEmpty()) {
-            term->writeText(commit);   // 已上屏的文字直接送进 pty
+            if (Terminal *t = activeTerm()) t->writeText(commit);   // 已上屏的文字直接送进 pty
         }
         preedit_ = e->preeditString();
-        if (overlay_) overlay_->update();
+        if (webMode_) { termDirty_ = true; sceneDirty_ = true; }   // 由 40ms 的 pushScene 带进页面
         update();
         e->accept();
     }
@@ -1765,20 +3125,65 @@ protected:
     {
         if (q == Qt::ImEnabled) return true;
         if (q == Qt::ImHints) return int(Qt::ImhNoPredictiveText);
-        if (q == Qt::ImCursorRectangle && term) {
-            const Screen &s = term->parser.screen;
-            return QRectF(s.cc * cw_, s.cr * ch_, cw_, ch_).toRect();
+        if (q == Qt::ImCursorRectangle && activeTerm()) {
+            const Screen &s = activeTerm()->parser.screen;
+            Pane *p = panes_.value(activePaneId());
+            const QRect r = p ? p->rect : QRect(0, 0, 0, 0);
+            return QRectF(r.x() + s.cc * cw_, r.y() + s.cr * ch_, cw_, ch_).toRect();
         }
         if (q == Qt::ImSurroundingText) return QString();
         return QWidget::inputMethodQuery(q);
     }
 
+    void dragEnterEvent(QDragEnterEvent *e) override
+    {
+        if (e->mimeData()->hasUrls() || e->mimeData()->hasText()) e->acceptProposedAction();
+    }
+
+    void dropEvent(QDropEvent *e) override
+    {
+        QStringList parts;
+        if (e->mimeData()->hasUrls()) {
+            for (const QUrl &u : e->mimeData()->urls()) {
+                if (!u.isLocalFile()) continue;
+                QString p = QDir::toNativeSeparators(u.toLocalFile());
+                if (p.contains(QLatin1Char(' '))) p = QLatin1Char('"') + p + QLatin1Char('"');
+                parts << p;
+            }
+        }
+        QString text = parts.isEmpty() ? e->mimeData()->text().trimmed() : parts.join(QLatin1Char(' '));
+        if (text.isEmpty()) { e->ignore(); return; }
+        if (Terminal *t = activeTerm()) t->writeText(text);
+        setFocus(Qt::MouseFocusReason);
+        e->acceptProposedAction();
+    }
+
+    bool focusNextPrevChild(bool) override { return false; }
+
     void keyPressEvent(QKeyEvent *e) override
     {
         if (e->key() == Qt::Key_Escape && adjustMode_) { exitAdjustMode(); return; }
-        if (e->modifiers() & Qt::ControlModifier && e->modifiers() & Qt::ShiftModifier
-            && e->key() == Qt::Key_L) { enterAdjustMode(); return; }
-        if (e->modifiers() & Qt::ControlModifier && e->key() == Qt::Key_Comma) {
+        const bool ctrl = e->modifiers() & Qt::ControlModifier;
+        const bool shift = e->modifiers() & Qt::ShiftModifier;
+        // 多标签 / 分屏快捷键（照 Konsole 的习惯）
+        if (ctrl && shift) {
+            switch (e->key()) {
+            case Qt::Key_L: enterAdjustMode(); return;
+            case Qt::Key_T: newTab(); return;
+            case Qt::Key_W: closeActivePane(); return;
+            case Qt::Key_O: splitActive(Qt::Horizontal); return;   // 左右分屏
+            case Qt::Key_E: splitActive(Qt::Vertical); return;     // 上下分屏
+            case Qt::Key_F: toggleMaximizePane(activePaneId()); return;   // 最大化窗格
+            case Qt::Key_Right: focusPane(+1); return;
+            case Qt::Key_Left:  focusPane(-1); return;
+            case Qt::Key_Down:  focusPane(+1); return;
+            case Qt::Key_Up:    focusPane(-1); return;
+            case Qt::Key_Tab:   switchTab(+1); return;
+            case Qt::Key_Backtab: switchTab(-1); return;
+            default: break;
+            }
+        }
+        if (ctrl && e->key() == Qt::Key_Comma) {
             openSettings();
             return;
         }
@@ -1788,12 +3193,14 @@ protected:
         }
         QByteArray out = encodeKey(e);
         if (!out.isEmpty()) {
+            Terminal *t = activeTerm();
+            if (!t) return;
             // shell 还没画出第一屏时先攒着：此时光标坐标还是 0,0，直接写会打到左上角
             const QString txt = QString::fromUtf8(out);
-            if (term->outSeq() == 0 && pendingKeys_.size() < 256)
+            if (t->outSeq() == 0 && pendingKeys_.size() < 256)
                 pendingKeys_ += txt;
             else
-                term->writeText(txt);
+                t->writeText(txt);
             e->accept();
         } else {
             QWidget::keyPressEvent(e);
@@ -1803,9 +3210,10 @@ protected:
     void resizeEvent(QResizeEvent *e) override
     {
         QWidget::resizeEvent(e);
-        resizeToCells();
         layoutLayers();
-        termDirty_ = true;
+        relayout();
+        pushScene(true);
+        syncPageMetrics();
     }
 
     void wheelEvent(QWheelEvent *e) override
@@ -1826,13 +3234,79 @@ protected:
             if (e->button() == Qt::LeftButton) adjustLast_ = e->pos();
             return;
         }
+        const QPoint pos = e->pos();
+
+        // —— 工具栏：新建标签页 / 拆分视图 / 复制 / 粘贴 / 设置
+        if (pos.y() < dpx(kToolbarH)) {
+            if (e->button() == Qt::LeftButton) {
+                for (const auto &b : toolbarButtons_)
+                    if (b.rect.contains(pos)) { toolbarAction(b.id); return; }
+            }
+            return;
+        }
+        // —— 标签条：点标签切标签、点 × 关窗格、点 + 新建标签
+        if (tabs_.size() > 1 && pos.y() < dpx(kToolbarH) + dpx(kTabBarH)) {
+            if (e->button() != Qt::LeftButton) return;
+            if (newTabRect_.contains(pos)) { newTab(); return; }
+            const int ti = tabAt(pos);
+            if (ti >= 0) {
+                if (ti < tabCloseRects_.size() && tabCloseRects_[ti].contains(pos)) {
+                    activeTab_ = ti;
+                    syncActiveTabState();
+                    closeActivePane();
+                } else if (ti != activeTab_) {
+                    activeTab_ = ti;
+                    syncActiveTabState();
+                    relayout();
+                    pushScene(true);
+                }
+            }
+            return;
+        }
+
+        // —— 窗格标题条：按钮 = 移到新标签页 / 最大化 / 关闭；点空白处 = 选中窗格
+        for (auto *p : panes_) {
+            if (p->headerRect.isEmpty() || !p->headerRect.contains(pos)) continue;
+            if (e->button() != Qt::LeftButton) return;
+            for (const auto &b : p->headerButtons) {
+                if (!b.rect.contains(pos)) continue;
+                if (b.id == QLatin1String("move")) {
+                    if (p->id != activePaneId()) activatePane(p->id);
+                    ungroupActivePane();
+                } else if (b.id == QLatin1String("max")) {
+                    toggleMaximizePane(p->id);
+                } else if (b.id == QLatin1String("close")) {
+                    if (p->id != activePaneId()) activatePane(p->id);
+                    closeActivePane();
+                }
+                return;
+            }
+            if (p->id != activePaneId()) activatePane(p->id);
+            return;
+        }
+
+        // —— 分割条：按下开始拖动
         if (e->button() == Qt::LeftButton) {
+            for (const auto &s : separators_) {
+                if (s.first.adjusted(-1, -1, 1, 1).contains(pos)) {
+                    dragSep_ = s.second;
+                    dragSepRect_ = subtreeRect(dragSep_);
+                    setCursor(Qt::SplitHCursor);
+                    return;
+                }
+            }
+        }
+
+        // —— 窗格：先激活，再开始选区
+        const int pid = paneAt(pos);
+        if (pid >= 0 && pid != activePaneId()) activatePane(pid);
+        if (e->button() == Qt::LeftButton && pid >= 0) {
             selecting_ = true;
-            selStart_ = cellAt(e->pos());
+            selStart_ = cellAtInPane(pos, pid);
             selEnd_ = selStart_;
             hasSel_ = true;
-        termDirty_ = true;
-            update();
+            sceneDirty_ = true;
+            pushScene();
         } else if (e->button() == Qt::MiddleButton) {
             pasteClipboard();
         }
@@ -1855,25 +3329,52 @@ protected:
             const qreal ny = 1.0 - (e->pos().y() / qreal(height())) * 2.0;   // Cubism：上为正
             setL2dCursor(nx, ny);
         }
+        // 拖动分割条改比例
+        if (dragSep_ && (e->buttons() & Qt::LeftButton)) {
+            const QRect r = dragSepRect_;
+            if (dragSep_->orient == Qt::Horizontal) {
+                if (r.width() > dpx(kGap))
+                    dragSep_->ratio = qBound(0.10, (e->pos().x() - r.x()) / qreal(r.width() - dpx(kGap)), 0.90);
+            } else {
+                if (r.height() > dpx(kGap))
+                    dragSep_->ratio = qBound(0.10, (e->pos().y() - r.y()) / qreal(r.height() - dpx(kGap)), 0.90);
+            }
+            relayout();
+            pushScene();
+            return;
+        }
         if (!selecting_) return;
-        const QPoint c = cellAt(e->pos());
-        if (c != selEnd_) { selEnd_ = c; update(); }
+        const int pid = activePaneId();
+        const QPoint c = cellAtInPane(e->pos(), pid);
+        if (c != selEnd_) { selEnd_ = c; sceneDirty_ = true; pushScene(); }
     }
 
     void mouseReleaseEvent(QMouseEvent *e) override
     {
         if (adjustMode_) return;
+        if (dragSep_) {
+            dragSep_ = nullptr;
+            setCursor(Qt::IBeamCursor);
+            pushScene(true);
+            return;
+        }
         if (e->button() != Qt::LeftButton || !selecting_) return;
         selecting_ = false;
         if (selStart_ == selEnd_) hasSel_ = false;   // 单击 = 取消选中
-        update();
+        sceneDirty_ = true;                          // web 模式：让页面把旧高亮擦掉
+        pushScene();
     }
 
     void mouseDoubleClickEvent(QMouseEvent *e) override
     {
         if (adjustMode_) { exitAdjustMode(); return; }
-        const QPoint c = cellAt(e->pos());
-        const Screen &s = term->parser.screen;
+        const int pid = paneAt(e->pos());
+        if (pid < 0) return;
+        if (pid != activePaneId()) activatePane(pid);
+        const QPoint c = cellAtInPane(e->pos(), pid);
+        Terminal *t = activeTerm();
+        if (!t) return;
+        const Screen &s = t->parser.screen;
         if (c.y() < 0 || c.y() >= s.rows) return;
         auto isWord = [](char32_t ch) {
             return (ch >= U'0' && ch <= U'9') || (ch >= U'a' && ch <= U'z') ||
@@ -1886,8 +3387,8 @@ protected:
         selStart_ = QPoint(a, c.y());
         selEnd_ = QPoint(b, c.y());
         hasSel_ = true;
-        termDirty_ = true;
-        update();
+        sceneDirty_ = true;
+        pushScene();
     }
 
     void contextMenuEvent(QContextMenuEvent *e) override
@@ -1902,19 +3403,39 @@ protected:
         QAction *all = menu.addAction(QStringLiteral("全选"));
         QAction *clear = menu.addAction(QStringLiteral("清屏"));
         menu.addSeparator();
+        QAction *newTabA = menu.addAction(QStringLiteral("新建标签"));
+        newTabA->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+T")));
+        QAction *splitMenuA = menu.addAction(QStringLiteral("拆分视图…"));
+        const bool groupedNow = activeTab_ >= 0 && activeTab_ < tabs_.size()
+                                && tabs_[activeTab_].root && !tabs_[activeTab_].root->leaf;
+        QAction *ungroupA = menu.addAction(QStringLiteral("取消分组"));
+        ungroupA->setEnabled(groupedNow);
+        QAction *closePaneA = menu.addAction(QStringLiteral("关闭当前窗格"));
+        closePaneA->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+W")));
+        menu.addSeparator();
         QAction *settings = menu.addAction(QStringLiteral("设置…"));
         settings->setShortcut(QKeySequence(QStringLiteral("Ctrl+,")));
         QAction *chosen = menu.exec(e->globalPos());
         if (chosen == copy) copySelection();
         else if (chosen == paste) pasteClipboard();
         else if (chosen == all) {
-            selStart_ = QPoint(0, 0);
-            selEnd_ = QPoint(term->parser.screen.cols - 1, term->parser.screen.rows - 1);
-            hasSel_ = true;
-        termDirty_ = true;
-            update();
+            Terminal *t = activeTerm();
+            if (t) {
+                selStart_ = QPoint(0, 0);
+                selEnd_ = QPoint(t->parser.screen.cols - 1, t->parser.screen.rows - 1);
+                hasSel_ = true;
+                sceneDirty_ = true;
+            }
         } else if (chosen == clear) {
-            term->write("\x0c");
+            if (Terminal *t = activeTerm()) t->write("\x0c");
+        } else if (chosen == newTabA) {
+            newTab();
+        } else if (chosen == splitMenuA) {
+            showSplitMenu();
+        } else if (chosen == ungroupA) {
+            ungroupActivePane();
+        } else if (chosen == closePaneA) {
+            closeActivePane();
         } else if (chosen == settings) {
             openSettings();
         }
@@ -1958,11 +3479,12 @@ private:
             return {};
         }
         if (ctrl && shift && key == Qt::Key_A) {
-            selStart_ = QPoint(0, 0);
-            selEnd_ = QPoint(term->parser.screen.cols - 1, term->parser.screen.rows - 1);
-            hasSel_ = true;
-        termDirty_ = true;
-            update();
+            if (Terminal *t = activeTerm()) {
+                selStart_ = QPoint(0, 0);
+                selEnd_ = QPoint(t->parser.screen.cols - 1, t->parser.screen.rows - 1);
+                hasSel_ = true;
+                sceneDirty_ = true;
+            }
             return {};
         }
 
@@ -1970,6 +3492,7 @@ private:
         case Qt::Key_Return: case Qt::Key_Enter: return "\r";
         case Qt::Key_Backspace: return "\x7f";
         case Qt::Key_Tab: return "\t";
+        case Qt::Key_Backtab: return "\x1b[Z";
         case Qt::Key_Escape: return "\x1b";
         case Qt::Key_Up: return "\x1b[A";
         case Qt::Key_Down: return "\x1b[B";
@@ -2011,9 +3534,10 @@ private:
 
     QPoint cellAt(const QPoint &pos) const
     {
-        int c = qBound(0, int(pos.x() / cw_), term->parser.screen.cols - 1);
-        int r = qBound(0, int(pos.y() / ch_), term->parser.screen.rows - 1);
-        return QPoint(c, r);
+        // 兼容旧调用：先按窗格命中，再换算成该窗格内的单元格
+        int pid = paneAt(pos);
+        if (pid < 0) return QPoint(-1, -1);
+        return cellAtInPane(pos, pid);
     }
 
     void copySelection()
@@ -2024,11 +3548,25 @@ private:
 
     void pasteClipboard()
     {
+        const QMimeData *md = QApplication::clipboard()->mimeData();
+        if (md && md->hasUrls()) {
+            QStringList parts;
+            for (const QUrl &u : md->urls()) {
+                if (!u.isLocalFile()) continue;
+                QString p = QDir::toNativeSeparators(u.toLocalFile());
+                if (p.contains(QLatin1Char(' '))) p = QLatin1Char('"') + p + QLatin1Char('"');
+                parts << p;
+            }
+            if (!parts.isEmpty()) {
+                if (Terminal *t = activeTerm()) t->writeText(parts.join(QLatin1Char(' ')));
+                return;
+            }
+        }
         QString text = QApplication::clipboard()->text();
         if (text.isEmpty()) return;
         text.replace(QStringLiteral("\r\n"), QStringLiteral("\r"));
         text.replace(QLatin1Char('\n'), QLatin1Char('\r'));
-        term->write(text.toUtf8());   // 让 readline 按“回车”处理
+        if (Terminal *t = activeTerm()) t->write(text.toUtf8());   // 让 readline 按“回车”处理
     }
 };
 
@@ -2036,6 +3574,15 @@ private:
 class ApiServer : public QObject {
     Q_OBJECT
 public:
+    // 请求里带 {"pane":N} 就作用到那个窗格，否则用主窗格
+    Terminal *termFor(const QJsonObject &req)
+    {
+        if (view_ && req.contains(QStringLiteral("pane"))) {
+            if (Terminal *t = view_->termById(req.value(QStringLiteral("pane")).toInt())) return t;
+        }
+        return term_;
+    }
+
     ApiServer(Terminal *t, const QString &path, TermView *v = nullptr, QObject *parent = nullptr)
         : QObject(parent), term_(t), view_(v), path_(path)
     {
@@ -2129,27 +3676,32 @@ private:
             subs_.remove(s);
             reply(s, {{QStringLiteral("op"), QStringLiteral("unsubscribed")}});
         } else if (op == QLatin1String("screen")) {
+            Terminal *t = termFor(req);
             reply(s, {{QStringLiteral("op"), QStringLiteral("screen")},
-                      {QStringLiteral("text"), term_->screenText()}});
+                      {QStringLiteral("pane"), t == term_ ? 1 : 0},
+                      {QStringLiteral("text"), t->screenText()}});
         } else if (op == QLatin1String("clear")) {
-            term_->parser.screen.eraseDisplay(2);
+            termFor(req)->parser.screen.eraseDisplay(2);
             reply(s, {{QStringLiteral("op"), QStringLiteral("ack")}});
         } else if (op == QLatin1String("send")) {
-            term_->writeText(req.value(QStringLiteral("data")).toString());
+            termFor(req)->writeText(req.value(QStringLiteral("data")).toString());
             reply(s, {{QStringLiteral("op"), QStringLiteral("ack")}});
         } else if (op == QLatin1String("ping")) {
+            Terminal *t = termFor(req);
             reply(s, {{QStringLiteral("op"), QStringLiteral("pong")},
-                      {QStringLiteral("rows"), term_->rows},
-                      {QStringLiteral("cols"), term_->cols}});
+                      {QStringLiteral("rows"), t->rows},
+                      {QStringLiteral("cols"), t->cols}});
         } else if (op == QLatin1String("dump")) {
+            Terminal *t = termFor(req);
             reply(s, {{QStringLiteral("op"), QStringLiteral("text")},
-                      {QStringLiteral("text"), term_->screenText()}});
+                      {QStringLiteral("text"), t->screenText()}});
         } else if (op == QLatin1String("type")) {
-            term_->writeText(req.value(QStringLiteral("data")).toString());
+            termFor(req)->writeText(req.value(QStringLiteral("data")).toString());
             reply(s, {{QStringLiteral("op"), QStringLiteral("ack")}});
         } else if (op == QLatin1String("resize")) {
-            term_->resizeTo(req.value(QStringLiteral("rows")).toInt(term_->rows),
-                            req.value(QStringLiteral("cols")).toInt(term_->cols));
+            Terminal *t = termFor(req);
+            t->resizeTo(req.value(QStringLiteral("rows")).toInt(t->rows),
+                        req.value(QStringLiteral("cols")).toInt(t->cols));
             reply(s, {{QStringLiteral("op"), QStringLiteral("ack")}});
         } else if (op == QLatin1String("exec")) {
             startExec(s, req);
@@ -2162,6 +3714,63 @@ private:
                     if (sp) reply(sp, {{QStringLiteral("op"), QStringLiteral("l2d-debug")},
                                        {QStringLiteral("json"), v.toString()}});
                 });
+        } else if (op == QLatin1String("session")) {
+            if (view_) {
+                if (req.contains(QStringLiteral("name"))) {
+                    const QString nm = req.value(QStringLiteral("name")).toString();
+                    view_->setSessionName(nm);   // 同时成为当前标签页的标题
+                }
+                if (req.contains(QStringLiteral("state")))
+                    view_->setSessionState(req.value(QStringLiteral("state")).toString());
+                // 同步 L2D：状态名原样传下去（idle=眼神跟随 / working=查阅书籍 /
+                // thinking=深度思考 / done=脸红求夸）。不要把 working 折成 thinking——页面里
+                // 这是两个不同动作；未知状态一律回落 idle。
+                QString l2d = view_->sessionState();
+                if (l2d != QLatin1String("idle") && l2d != QLatin1String("working")
+                    && l2d != QLatin1String("thinking") && l2d != QLatin1String("done"))
+                    l2d = QStringLiteral("idle");
+                view_->setL2dState(l2d);
+                reply(s, {{QStringLiteral("op"), QStringLiteral("session")},
+                          {QStringLiteral("ok"), true},
+                          {QStringLiteral("name"), view_->sessionName()},
+                          {QStringLiteral("state"), view_->sessionState()},
+                          {QStringLiteral("l2d"), l2d}});
+                return;
+            }
+            reply(s, {{QStringLiteral("op"), QStringLiteral("error")},
+                      {QStringLiteral("message"), QStringLiteral("no view")}});
+        } else if (op == QLatin1String("panes")) {
+            if (!view_) { reply(s, {{QStringLiteral("op"), QStringLiteral("error")},
+                                    {QStringLiteral("message"), QStringLiteral("no view")}}); return; }
+            QJsonObject out = view_->panesInfo();
+            out.insert(QStringLiteral("op"), QStringLiteral("panes"));
+            reply(s, out);
+        } else if (op == QLatin1String("split")) {
+            if (!view_) { reply(s, {{QStringLiteral("op"), QStringLiteral("error")},
+                                    {QStringLiteral("message"), QStringLiteral("no view")}}); return; }
+            const QString orient = req.value(QStringLiteral("orientation")).toString();
+            view_->splitActive(orient == QLatin1String("h") || orient == QLatin1String("top-bottom")
+                                   ? Qt::Vertical : Qt::Horizontal);
+            QJsonObject out = view_->panesInfo();
+            out.insert(QStringLiteral("op"), QStringLiteral("split"));
+            reply(s, out);
+        } else if (op == QLatin1String("ungroup")) {
+            if (!view_) { reply(s, {{QStringLiteral("op"), QStringLiteral("error")},
+                                    {QStringLiteral("message"), QStringLiteral("no view")}}); return; }
+            view_->ungroupActivePane();
+            QJsonObject out = view_->panesInfo();
+            out.insert(QStringLiteral("op"), QStringLiteral("ungroup"));
+            reply(s, out);
+        } else if (op == QLatin1String("tab-new") || op == QLatin1String("tab-close")
+                   || op == QLatin1String("tab-next")) {
+            if (!view_) { reply(s, {{QStringLiteral("op"), QStringLiteral("error")},
+                                    {QStringLiteral("message"), QStringLiteral("no view")}}); return; }
+            if (op == QLatin1String("tab-new")) view_->newTab();
+            else if (op == QLatin1String("tab-close")) view_->closeActivePane(false);
+            else view_->switchTab(+1);
+            QJsonObject out = view_->panesInfo();
+            out.insert(QStringLiteral("op"), op);
+            reply(s, out);
         } else if (op == QLatin1String("l2d")) {
             QJsonObject out{{QStringLiteral("op"), QStringLiteral("l2d")}};
             if (view_) {
@@ -2260,11 +3869,116 @@ private:
 
 
 // ============================================================ main
+
+#ifdef Q_OS_WIN
+static int runPtyHost(QApplication &app, const QString &pipe, const QString &stateDir, const QString &shellOpt)
+{
+    QLocalSocket *peer = nullptr;
+    for (int i = 0; i < 40 && !peer; ++i) {
+        auto *cand = new QLocalSocket;
+        cand->connectToServer(pipe);
+        if (cand->waitForConnected(500)) peer = cand; else delete cand;
+        if (!peer) QThread::msleep(250);
+    }
+    if (!peer) { DONLOG("donsole-t: host 等不到 GUI 管道 %s\n", qPrintable(pipe)); return 2; }
+
+    auto send = [](QLocalSocket *sock, char type, int pane, const QByteArray &payload = {}) {
+        if (!sock || sock->state() != QLocalSocket::ConnectedState) return;
+        QByteArray b;
+        b.append(type);
+        b.append(char(pane & 0xff));
+        const quint32 n = quint32(payload.size());
+        b.append(char(n & 0xff)); b.append(char((n >> 8) & 0xff));
+        b.append(char((n >> 16) & 0xff)); b.append(char((n >> 24) & 0xff));
+        b.append(payload);
+        sock->write(b); sock->flush();
+    };
+
+    // 多窗格：host 在 High 权限下为每个窗格起一个 shell，帧里带 pane id 路由。
+    QHash<int, Terminal *> *panes = new QHash<int, Terminal *>;
+    auto startPane = [&](int id) {
+        if (panes->contains(id)) return;
+        auto *t = new Terminal;
+        if (!t->start(stateDir, shellOpt)) {
+            DONLOG("donsole-t: host 启动窗格 %d 的 shell 失败\n", id);
+            delete t;
+            send(peer, 0x58, id);
+            return;
+        }
+        DONLOG("donsole-t: host pane %d ready (shell IL=0x%x, self IL=0x%x)\n",
+               id, pidIL(DWORD(t->rawPty()->shellPid())), curProcessIL());
+        // dataReady 来自 ConPTY 读线程：必须让 Qt 队列投递到主线程再碰 socket
+        QObject::connect(t->rawPty(), &Pty::dataReady, &app, [peer, id](const QByteArray &d) {
+            if (!peer || peer->state() != QLocalSocket::ConnectedState) return;
+            QByteArray b; b.append(char(0x44)); b.append(char(id & 0xff));
+            const quint32 n = quint32(d.size());
+            b.append(char(n & 0xff)); b.append(char((n >> 8) & 0xff));
+            b.append(char((n >> 16) & 0xff)); b.append(char((n >> 24) & 0xff));
+            b.append(d);
+            peer->write(b); peer->flush();
+        });
+        QObject::connect(t->rawPty(), &Pty::exited, &app, [peer, id] {
+            if (!peer || peer->state() != QLocalSocket::ConnectedState) return;
+            QByteArray b; b.append(char(0x58)); b.append(char(id & 0xff));
+            b.append(char(0)); b.append(char(0)); b.append(char(0)); b.append(char(0));
+            peer->write(b); peer->flush();
+        });
+        panes->insert(id, t);
+    };
+
+    startPane(1);
+
+    QByteArray *rx = new QByteArray;
+    QObject::connect(peer, &QLocalSocket::readyRead, [&, rx] {
+        *rx += peer->readAll();
+        while (rx->size() >= 6) {
+            const char type = rx->at(0);
+            const int pane = quint8(rx->at(1));
+            const quint32 n = quint32(quint8(rx->at(2))) | (quint32(quint8(rx->at(3))) << 8)
+                            | (quint32(quint8(rx->at(4))) << 16) | (quint32(quint8(rx->at(5))) << 24);
+            if (quint32(rx->size()) < 6 + n) break;
+            const QByteArray pl = rx->mid(6, int(n));
+            rx->remove(0, 6 + int(n));
+            Terminal *t = panes->value(pane);
+            if (type == 0x43) {                       // 'C' 新建窗格
+                startPane(pane);
+            } else if (type == 0x49 && t) {           // 'I' 输入
+                t->rawPty()->write(pl);
+            } else if (type == 0x52 && t && pl.size() >= 4) {   // 'R' resize
+                t->resizeTo(quint8(pl[0]) | (quint8(pl[1]) << 8), quint8(pl[2]) | (quint8(pl[3]) << 8));
+            } else if (type == 0x58) {                // 'X' 关闭窗格
+                if (Terminal *old = panes->take(pane)) {
+                    old->rawPty()->closePty();
+                    old->deleteLater();
+                }
+                if (panes->isEmpty()) QCoreApplication::quit();
+            }
+        }
+    });
+    QObject::connect(peer, &QLocalSocket::disconnected, [] { QCoreApplication::quit(); });
+    return app.exec();
+}
+#endif
+
 int main(int argc, char **argv)
 {
+#ifdef Q_OS_WIN
+    if (AttachConsole(ATTACH_PARENT_PROCESS)) {
+        freopen("CONOUT$", "w", stdout);
+        freopen("CONOUT$", "w", stderr);
+        setvbuf(stderr, nullptr, _IONBF, 0);
+    }
+#endif
     // QtWebEngine 要求：必须在 QApplication 之前设置
     QCoreApplication::setAttribute(Qt::AA_ShareOpenGLContexts, true);
     // 允许 file:// 页面读取任意本地文件 —— 第三方 Live2D 模型（任意路径的 model3.json）需要
+    bool deElevatedGui = false;
+    for (int i = 1; i < argc; ++i)
+        if (qstrcmp(argv[i], "--pty-connect") == 0) deElevatedGui = true;
+    if (deElevatedGui) {
+        qputenv("QTWEBENGINE_DISABLE_SANDBOX", "1");
+        qputenv("QTWEBENGINE_CHROMIUM_FLAGS", "--no-sandbox --allow-file-access-from-files --enable-unsafe-swiftshader");
+    }
     if (qEnvironmentVariableIsEmpty("QTWEBENGINE_CHROMIUM_FLAGS")) {
         // file:// 下要读模型文件；虚拟化/远程桌面/黑名单 GPU 时软件 WebGL 需要显式允许
         qputenv("QTWEBENGINE_CHROMIUM_FLAGS",
@@ -2272,8 +3986,29 @@ int main(int argc, char **argv)
                 "--ignore-gpu-blocklist --enable-webgl");
     }
     QApplication app(argc, argv);
+    // 降权 GUI 没有控制台，stderr 会整段丢掉 —— Chromium 崩溃前的 FATAL/CHECK 行也就看不到。
+    // 把它接到 <exe目录>/donsole-gui.log（追加写，每次启动都在同一个文件里）。
+    {
+        DONLOG("donsole-t: start pid=%d\n", int(QCoreApplication::applicationPid()));
+        if (deElevatedGui) {
+            // 降权的 GUI 是 GUI 子系统、又没有控制台，stderr 会全部丢掉 ——
+            // Chromium 崩溃前打印的 FATAL/CHECK 行也就无从查看。接到文件里。
+            const QByteArray guiLog =
+                (QCoreApplication::applicationDirPath() + QStringLiteral("/donsole-gui.log")).toLocal8Bit();
+            if (FILE *f = freopen(guiLog.constData(), "a", stderr)) {
+                setvbuf(stderr, nullptr, _IONBF, 0);
+                DONLOG("donsole-t: gui stderr -> %s\n", guiLog.constData());
+            }
+        }
+    }
+#ifdef Q_OS_WIN
+    SetUnhandledExceptionFilter(donCrashFilter);   // 崩溃时把模块+偏移写进日志
+#endif
+    qInstallMessageHandler(donQtMessageHandler);   // qWarning/qFatal 也进日志
     QCommandLineParser p;
     p.addHelpOption();
+    p.addOption({{QStringLiteral("pty-host")}, QStringLiteral("(internal) pty host"), QStringLiteral("pipe")});
+    p.addOption({{QStringLiteral("pty-connect")}, QStringLiteral("(internal) GUI waits for host"), QStringLiteral("pipe")});
     p.addOption({{QStringLiteral("dir")}, QStringLiteral("state dir"), QStringLiteral("dir")});
     p.addOption({{QStringLiteral("socket")}, QStringLiteral("unix socket"), QStringLiteral("sock")});
     p.addOption({{QStringLiteral("shell")}, QStringLiteral("shell program (bash/pwsh/cmd)"), QStringLiteral("path")});
@@ -2292,7 +4027,11 @@ int main(int argc, char **argv)
     p.addOption({{QStringLiteral("copy-out")}, QStringLiteral("print selection"), QStringLiteral("path")});
     p.process(app);
 
-    const QString stateDir = QFileInfo(p.value(QStringLiteral("dir"))).absoluteFilePath();
+    // 不传 --dir 时原来是空字符串 → 状态路径变成 "/l2d/state"（Windows 上落到 C:\l2d）。
+    // 默认取当前目录，和 donsole CLI 的 <项目>/.donsole 习惯一致。
+    QString stateDirArg = p.value(QStringLiteral("dir"));
+    if (stateDirArg.isEmpty()) stateDirArg = QDir::currentPath();
+    const QString stateDir = QFileInfo(stateDirArg).absoluteFilePath();
     QString socketPath = p.value(QStringLiteral("socket"));
     if (socketPath.isEmpty()) {
         const QString id = QString::number(qHash(stateDir), 16);
@@ -2303,8 +4042,37 @@ int main(int argc, char **argv)
 #endif
     }
 
+    // Windows 的分裂/提权参数只在这个平台有意义；其它平台 connectPipe 保持空。
+    QString connectPipe;
+#ifdef Q_OS_WIN
+    const QString hostPipe = p.value(QStringLiteral("pty-host"));
+    if (!hostPipe.isEmpty()) return runPtyHost(app, hostPipe, stateDir, p.value(QStringLiteral("shell")));
+
+    connectPipe = p.value(QStringLiteral("pty-connect"));
+    if (connectPipe.isEmpty() && curProcessIL() >= SECURITY_MANDATORY_HIGH_RID) {
+        const QString pipe = QStringLiteral("donsole-host-%1")
+                                 .arg(QRandomGenerator::global()->generate64(), 16, 16, QLatin1Char('0'));
+        QStringList childArgs{ QStringLiteral("--pty-connect"), pipe };
+        childArgs += QCoreApplication::arguments().mid(1);
+        DONLOG("donsole-t: admin -> split, self IL=0x%x pipe=%s\n", curProcessIL(), qPrintable(pipe));
+        if (launchUnelevated(QCoreApplication::applicationFilePath(), childArgs)) {
+            const int rc = runPtyHost(app, pipe, stateDir, p.value(QStringLiteral("shell")));
+            if (rc != 2) return rc;
+            DONLOG("donsole-t: GUI 没连上，回退单进程提权窗口\n");
+        } else {
+            DONLOG("donsole-t: 降权启动失败，继续提权窗口\n");
+        }
+    }
+
+    // 走到这里的都是 GUI 进程（pty host 已经在上面 return 了）：把子进程（Chromium 的
+    // QtWebEngineProcess、本地 ConPTY 的 shell）绑进一个 "关句柄就杀光" 的 job，
+    // 这样进程被 taskkill / 崩溃时不会留下孤儿（之前留过 1 GB 的 QtWebEngineProcess）。
+    ensureChildrenDieWithUs();
+#endif
+
     Terminal term;
     const QString shellOpt = p.value(QStringLiteral("shell"));
+    if (!connectPipe.isEmpty()) term.setRemotePipe(connectPipe);
 
     TermView view(&term);
     if (!p.value(QStringLiteral("wallpaper")).isEmpty())
@@ -2342,8 +4110,8 @@ int main(int argc, char **argv)
         const QString statePath = stateDir + QStringLiteral("/l2d/state");
         QDir().mkpath(stateDir + QStringLiteral("/l2d"));
         if (view.startWebL2d(liveUrl, statePath))
-            fprintf(stderr, "donsole-t: l2d(live) url=%s state=%s\n",
-                    qPrintable(liveUrl.toString()), qPrintable(statePath));
+            DONLOG("donsole-t: l2d(live) url=%s state=%s\n",
+                   qPrintable(liveUrl.toString()), qPrintable(statePath));
     } else if (!l2dDir.isEmpty()) {
         if (!view.startL2d(l2dDir))
             qWarning("donsole-t: l2d 未启用（缺 manifest.json 或 states 为空）: %s", qPrintable(l2dDir));
@@ -2359,7 +4127,11 @@ int main(int argc, char **argv)
              QCoreApplication::applicationDirPath() + QStringLiteral("/assets/icon-donsole.png")}) {
         if (!QFile::exists(cand)) continue;
         const QIcon ic(cand);
-        if (!ic.isNull()) { app.setWindowIcon(ic); break; }
+        if (!ic.isNull()) {
+            app.setWindowIcon(ic);
+            view.setBaseIcon(ic);   // 标题/任务栏图标上的状态色点基于它合成
+            break;
+        }
     }
     view.uiSettings = UiSettings::load();
     view.applySettings(view.uiSettings);
@@ -2382,6 +4154,10 @@ int main(int argc, char **argv)
                                   .arg(shellOpt.isEmpty() ? Terminal::resolveShell() : shellOpt));
         return 2;
     }
+    DONLOG("donsole-t: shell 已启动，准备显示窗口\n");
+    // 多标签/分屏：把第一个终端登记为 pane 1。管理员分裂模式下 pty 在 host 里，
+    // 协议还没升级成多 pane，所以那边先禁用新建。
+    view.initPanes(stateDir, shellOpt, !connectPipe.isEmpty(), connectPipe);
 
     ApiServer api(&term, socketPath, &view);
 
@@ -2476,7 +4252,9 @@ int main(int argc, char **argv)
         });
     }
 
+    QObject::connect(&app, &QCoreApplication::aboutToQuit, [] { DONLOG("donsole-t: 退出\n"); });
     if (!p.isSet(QStringLiteral("headless"))) view.show();
+    DONLOG("donsole-t: 窗口已显示，进入事件循环\n");
     return app.exec();
 }
 

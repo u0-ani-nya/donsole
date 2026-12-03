@@ -166,6 +166,17 @@ python tests\win_smoke_test.py dist\donsole-t.exe --shell powershell.exe
 
 有 bash 的机器上可以去掉 `--shell`，让它用 bash（`exec` 会走 F5 的精确模式）。
 
+### 回归自测（选区 / 失焦闪屏 / L2D 状态）
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\check-regressions.ps1
+```
+
+走命名管道直连 API，检查 `{"op":"session"}` 的 L2D 状态透传、`l2d/state` 文件与 API
+不互相覆盖、以及 web 模式下快照里没有 Qt 画的选区带。**必须用完整权限跑**：受限沙箱里
+QtWebEngine 的 Chromium 会直接退出。
+
+
 ## 已知限制
 
 * `bin/donsole`（bash TUI）和 `bin/donsole-d.py` 依赖 `AF_UNIX`/`pty` 模块，
@@ -174,3 +185,22 @@ python tests\win_smoke_test.py dist\donsole-t.exe --shell powershell.exe
 * 没有 bash 时 `exec` 只能返回输出、拿不到退出码（与「前台是 ssh/vim」时的行为一致）。
 * `windeployqt` 在受限环境里不可用（它也是用 Qt 的管道去跑 `qtpaths`），
   `build.ps1 -Dist` 改为按固定清单复制 DLL 与插件。
+
+## 解压后 shell 是 Low 完整性？（重要）
+
+如果发布包是**在受限环境里构建/解包的**，目录可能带上 `Low Mandatory Level` 的完整性标签，
+Windows 会把这个标签传给目录里新建的文件。表现是：
+
+- 窗口里的 shell `whoami /groups | findstr Mandatory` 显示 **Low**；
+- 普通用户目录（如 `AppData\Roaming`）写不进去，PowerShell 提示 PSReadLine 历史记录访问被拒。
+
+检查与修复（管理员 cmd）：
+
+```bat
+icacls . | findstr /i Mandatory
+icacls . /setintegritylevel Medium /t /c /q
+```
+
+包内自带 `fix-integrity.cmd`，右键"以管理员身份运行"即可。
+**更简单的办法**：把压缩包解压到 `C:\donsole` 这类全新目录（不要在受限/沙箱目录里解压）。
+

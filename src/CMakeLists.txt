@@ -17,6 +17,10 @@ add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../third_party/libvterm
                  ${CMAKE_CURRENT_BINARY_DIR}/libvterm)
 
 add_executable(donsole-t main.cpp)
+if(WIN32)
+    target_link_libraries(donsole-t PRIVATE userenv)
+endif()
+
 target_link_libraries(donsole-t PRIVATE Qt6::Widgets Qt6::Network Qt6::WebEngineWidgets vterm)
 
 if (UNIX AND NOT APPLE)
@@ -38,4 +42,10 @@ if (DONSOLE_MANUAL_MOC)
   set(DONSOLE_GEN_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated)
   file(MAKE_DIRECTORY ${DONSOLE_GEN_DIR})
   target_include_directories(donsole-t PRIVATE ${DONSOLE_GEN_DIR})
+endif()
+
+# Windows 可执行文件图标（linux/mac 不受影响）
+if(WIN32)
+    enable_language(RC)
+    target_sources(donsole-t PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../assets/donsole.rc)
 endif()
