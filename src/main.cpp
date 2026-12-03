@@ -1536,7 +1536,7 @@ public:
         platName = QStringLiteral("macOS");
 #endif
         QString creditHtml = QStringLiteral(
-            "<h3>donsole 1.5 / %1</h3>"
+            "<h3>donsole 1.5-fix / %1</h3>"
             "<p>制作：<a href=\"https://github.com/u0-ani-nya\">悠绫</a></p>"
             "<p>大肥鱼 Live2D 模型：<a href=\"https://space.bilibili.com/13737731\">@神宫凉子</a>"
             " 和 <a href=\"https://space.bilibili.com/3546725618813315\">@霓虹猫_NeonNeko</a></p>"
