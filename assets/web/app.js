@@ -285,6 +285,27 @@
     '"Microsoft YaHei UI", "Microsoft YaHei", "SimHei", "SimSun", sans-serif';
   const pickFont = (ch, size, bold) =>
     (ch && ch.codePointAt(0) >= 0x2E80 ? cjkFont(size, bold) : asciiFont(size, bold));
+
+  // 东亚洲宽字符：占两个单元格宽度（payload 里后面跟一个补位空格）
+  function isWideCp(cp) {
+    if (!cp) return false;
+    return (cp >= 0x1100 && cp <= 0x115F) || (cp >= 0x2E80 && cp <= 0x9FFF) ||
+           (cp >= 0xA960 && cp <= 0xA97F) || (cp >= 0xAC00 && cp <= 0xD7A3) ||
+           (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0xFE30 && cp <= 0xFE6F) ||
+           (cp >= 0xFF00 && cp <= 0xFF60) || (cp >= 0x1F000 && cp <= 0x1FAFF) ||
+           (cp >= 0x20000 && cp <= 0x3FFFD);
+  }
+  // 单元格列号 → 像素 x（宽字符按两格推进）
+  function xForCol(line, c, cw) {
+    let x = 0, col = 0, i = 0;
+    while (i < line.length && col < c) {
+      const ch = line[i];
+      if (isWideCp(ch.codePointAt(0))) { x += cw * 2; col += 2; i += 2; }
+      else { x += cw; col += 1; i += 1; }
+    }
+    if (col < c) x += (c - col) * cw;
+    return x;
+  }
   // 文字阴影：可开关、可调强度（不是整屏压暗的黑底）
   const applyShadow = () => {
     if (style.shadow) {
@@ -342,13 +363,16 @@
       const line = lines[r];
       if (!line) continue;
       let x = 0;
-      for (const ch of line) {
+      for (let i = 0; i < line.length; i++) {
+        const ch = line[i];
+        const wide = isWideCp(ch.codePointAt(0));
         if (ch !== ' ') {
           ctx.fillStyle = fgDefault;
           ctx.font = pickFont(ch, size, false);
           ctx.fillText(ch, ox + x, oy + r * chh + chh / 2);
         }
-        x += cw;
+        if (wide) { x += cw * 2; i++; }   // 宽字符 + 补位空格，一起吃掉
+        else x += cw;
       }
     }
     // 上色（非默认色 / 加粗）
@@ -356,11 +380,10 @@
       const [r, c, fg, bg, bold] = item;
       if (!fg && !bold) continue;
       const line = lines[r] || '';
-      const arr = Array.from(line);
-      const ch = arr[c] || ' ';
+      const ch = line[c] || ' ';
       ctx.fillStyle = fg ? '#' + (fg & 0xffffff).toString(16).padStart(6, '0') : '#ffffff';
       ctx.font = pickFont(ch, size, !!bold);
-      ctx.fillText(ch, ox + arr.slice(0, c).join('').length * cw, oy + r * chh + chh / 2);
+      ctx.fillText(ch, ox + xForCol(line, c, cw), oy + r * chh + chh / 2);
     }
     clearShadow();
     // 光标
@@ -483,6 +506,17 @@
       ctx.rect(r[0], r[1], r[2], r[3]);
       ctx.clip();
       paintTerm(p.term || {}, r[0], r[1]);
+      // 回滚指示条（历史行数 > 0 时出现在窗格右缘）
+      const sc = p.term && p.term.scroll;
+      if (sc && sc.hist > 0) {
+        const rows = (p.term.rows || 1);
+        const total = sc.hist + rows;
+        const barH = Math.max(24, r[3] * rows / total);
+        const frac = sc.hist > 1 ? Math.min(1, sc.off / sc.hist) : 0;
+        const barY = r[1] + (r[3] - barH) * (1 - frac);
+        ctx.fillStyle = sc.off > 0 ? 'rgba(160,200,240,0.55)' : 'rgba(150,180,220,0.3)';
+        ctx.fillRect(r[0] + r[2] - 6, barY, 4, barH);
+      }
       if (p.active) {
         clearShadow();
         ctx.strokeStyle = 'rgba(90,200,190,0.45)';

@@ -525,13 +525,13 @@ void Pty::readAvailable()
 
 void Pty::write(const QByteArray &data)
 {
-    if (remote_) { sendFrame(0x49, data); return; }
+    if (remote_ || (shared() && peers().value(paneId_) == this)) { sendFrame(0x49, data); return; }
     if (fd_ >= 0) { ssize_t n = ::write(fd_, data.constData(), size_t(data.size())); Q_UNUSED(n); }
 }
 
 void Pty::resize(int rows, int cols)
 {
-    if (remote_) { QByteArray pl; pl.append(char(rows & 0xff)); pl.append(char((rows >> 8) & 0xff)); pl.append(char(cols & 0xff)); pl.append(char((cols >> 8) & 0xff)); sendFrame(0x52, pl); return; }
+    if (remote_ || (shared() && peers().value(paneId_) == this)) { QByteArray pl; pl.append(char(rows & 0xff)); pl.append(char((rows >> 8) & 0xff)); pl.append(char(cols & 0xff)); pl.append(char((cols >> 8) & 0xff)); sendFrame(0x52, pl); return; }
     if (fd_ < 0) return;
     struct winsize ws{};
     ws.ws_row = rows;
@@ -681,13 +681,13 @@ bool Pty::start(const QString &program, const QStringList &args, const QString &
 
 void Pty::write(const QByteArray &data)
 {
-    if (remote_) { sendFrame(0x49, data); return; }
+    if (remote_ || (shared() && peers().value(paneId_) == this)) { sendFrame(0x49, data); return; }
     if (pipeIn_) { DWORD n = 0; WriteFile(pipeIn_, data.constData(), DWORD(data.size()), &n, nullptr); }
 }
 
 void Pty::resize(int rows, int cols)
 {
-    if (remote_) { QByteArray pl; pl.append(char(rows & 0xff)); pl.append(char((rows >> 8) & 0xff)); pl.append(char(cols & 0xff)); pl.append(char((cols >> 8) & 0xff)); sendFrame(0x52, pl); return; }
+    if (remote_ || (shared() && peers().value(paneId_) == this)) { QByteArray pl; pl.append(char(rows & 0xff)); pl.append(char((rows >> 8) & 0xff)); pl.append(char(cols & 0xff)); pl.append(char((cols >> 8) & 0xff)); sendFrame(0x52, pl); return; }
     if (hpc_) conptyApi().resize(hpc_, COORD{SHORT(cols), SHORT(rows)});
 }
 
@@ -856,12 +856,7 @@ public:
             for (int c = 0; c < s.cols; ++c) {
                 const char32_t ch = s.grid[r][c].ch;
                 line += QString::fromUcs4(&ch, 1);
-                if (cellWidth(ch) == 2) {
-                    // 宽字符占两格：补一个空格，让「字符下标 == 单元格下标」，
-                    // 否则页面里按列号取字符的着色层会错位（中文叠字/方框）
-                    line += QLatin1Char(' ');
-                    ++c;
-                }
+                if (cellWidth(ch) == 2) ++c;   // 宽字符占两格，跳过续格（不要补空格，API 文本要干净）
             }
             out << line.trimmed();
         }
@@ -1977,6 +1972,8 @@ public:
         QRect headerRect;      // 分屏时的窗格标题条（Konsole 的 TerminalHeaderBar）
         QVector<ToolButton> headerButtons;
         QString headerTitle;
+        int scroll = 0;        // 向上滚动了多少行（0 = 贴底）
+        int histSeen = 0;      // 上次看到的回滚行数（用来在新输出时保持视图）
     };
     struct PaneNode {
         bool leaf = true;
@@ -2275,17 +2272,24 @@ public:
         sceneDirty_ = true;
     }
 
-    QJsonObject termPayloadFor(Terminal *t, bool withUiState) const
+    QJsonObject termPayloadFor(Terminal *t, bool withUiState, int scrollOff = 0) const
     {
         QJsonObject o;
         if (!t) return o;
         const qreal d = dpr_ > 0 ? dpr_ : 1.0;
         const Screen &s = t->parser.screen;
+        const int hist = t->parser.histSize();
+        const int off = qBound(0, scrollOff, hist);
+        const int start = hist - off;   // 可见窗口第一行在 (history + screen) 里的下标
         QJsonArray lines, colors;
         for (int r = 0; r < s.rows; ++r) {
+            const int idx = start + r;
+            const QVector<Cell> *row = nullptr;
+            if (idx < hist) row = &t->parser.histLine(idx);
+            else if (idx - hist >= 0 && idx - hist < s.rows) row = &s.grid[idx - hist];
             QString line;
             for (int c = 0; c < s.cols; ++c) {
-                const Cell &cell = s.grid[r][c];
+                const Cell cell = row ? row->at(c) : Cell{};
                 line += QString::fromUcs4(&cell.ch, 1);
                 if (cellWidth(cell.ch) == 2) {
                     // 宽字符占两格：补空格，保证页面里「字符下标 == 单元格列号」
@@ -2301,6 +2305,8 @@ public:
         o = QJsonObject{
             {QStringLiteral("rows"), s.rows},
             {QStringLiteral("cols"), s.cols},
+            {QStringLiteral("scroll"), QJsonObject{{QStringLiteral("off"), off},
+                                                    {QStringLiteral("hist"), hist}}},
             {QStringLiteral("cw"), cw_ / d},
             {QStringLiteral("ch"), ch_ / d},
             {QStringLiteral("font"), termFont.family()},
@@ -2311,13 +2317,14 @@ public:
             {QStringLiteral("shadowStrength"), uiSettings.termShadowStrength},
             {QStringLiteral("lines"), lines},
             {QStringLiteral("colors"), colors},
-            {QStringLiteral("cur"), QJsonArray{s.cc, s.cr, s.cursorVisible ? 1 : 0}},
+            {QStringLiteral("cur"), QJsonArray{s.cc, s.cr, (s.cursorVisible && off == 0) ? 1 : 0}},
         };
         if (withUiState) {
-            o.insert(QStringLiteral("sel"), hasSel_
+            // 往回滚查看历史时，不显示光标/选区（它们对应屏幕坐标系）
+            o.insert(QStringLiteral("sel"), (hasSel_ && off == 0)
                  ? QJsonArray{selStart_.y(), selStart_.x(), selEnd_.y(), selEnd_.x()}
                  : QJsonArray{});
-            o.insert(QStringLiteral("pre"), preedit_.isEmpty()
+            o.insert(QStringLiteral("pre"), (preedit_.isEmpty() || off > 0)
                  ? QJsonValue()
                  : QJsonValue(QJsonObject{{QStringLiteral("t"), preedit_},
                                           {QStringLiteral("c"), s.cc},
@@ -2349,6 +2356,17 @@ public:
                                     {QStringLiteral("close"), cr}});
         }
         QJsonArray panes;
+        // 有新输出顶进回滚缓冲时，保持用户当前的查看位置（跟着往下挪）
+        for (auto *np : panes_) {
+            if (!np || !np->term) continue;
+            const int h = np->term->parser.histSize();
+            const int dlt = h - np->histSeen;
+            if (dlt != 0) {
+                np->histSeen = h;
+                np->scroll = (np->scroll > 0) ? qMin(np->scroll + qMax(0, dlt), h)
+                                              : qMax(0, qMin(np->scroll, h));
+            }
+        }
         if (activeTab_ >= 0 && activeTab_ < tabs_.size()) {
             QVector<int> ids;
             collectLeaves(tabs_[activeTab_].root, &ids);
@@ -2368,7 +2386,7 @@ public:
                     {QStringLiteral("hbtns"), hb},
                     {QStringLiteral("max"), id == maximizedPane_},
                     {QStringLiteral("active"), id == tabs_[activeTab_].activePane},
-                    {QStringLiteral("term"), termPayloadFor(p->term, id == tabs_[activeTab_].activePane)}});
+                    {QStringLiteral("term"), termPayloadFor(p->term, id == tabs_[activeTab_].activePane, p->scroll)}});
             }
         }
         QJsonArray seps;
@@ -2611,6 +2629,18 @@ public:
         }
         if (tabs_.isEmpty()) return;   // 不应该发生（上面限制了 pane 数 > 1）
         relayout();
+        pushScene(true);
+    }
+
+    // 回滚位置（API/脚本用）：0 = 贴底，越大越往历史里看
+    void scrollPane(int paneId, int off)
+    {
+        Pane *p = panes_.value(paneId > 0 ? paneId : activePaneId());
+        if (!p || !p->term) return;
+        const int hist = p->term->parser.histSize();
+        p->scroll = qBound(0, off, hist);
+        p->histSeen = hist;
+        sceneDirty_ = true;
         pushScene(true);
     }
 
@@ -3201,6 +3231,12 @@ protected:
                 pendingKeys_ += txt;
             else
                 t->writeText(txt);
+            // 一输入就回到底部（在历史里查找时这是常识行为）
+            if (Pane *p = panes_.value(activePaneId())) {
+                p->scroll = 0;
+                p->histSeen = t->parser.histSize();
+                sceneDirty_ = true;
+            }
             e->accept();
         } else {
             QWidget::keyPressEvent(e);
@@ -3224,7 +3260,20 @@ protected:
             e->accept();
             return;
         }
-        QWidget::wheelEvent(e);
+        // 滚轮回滚历史（滚轮在哪个窗格就滚哪个）
+        int pid = paneAt(e->position().toPoint());
+        if (pid < 0) pid = activePaneId();
+        Pane *p = panes_.value(pid);
+        if (!p || !p->term) { QWidget::wheelEvent(e); return; }
+        const int hist = p->term->parser.histSize();
+        if (hist <= 0) { QWidget::wheelEvent(e); return; }
+        const int delta = e->angleDelta().y();
+        if (delta == 0) { QWidget::wheelEvent(e); return; }
+        p->scroll = qBound(0, p->scroll + (delta > 0 ? 3 : -3), hist);
+        p->histSeen = hist;
+        sceneDirty_ = true;
+        pushScene();
+        e->accept();
     }
 
     void mousePressEvent(QMouseEvent *e) override
@@ -3754,6 +3803,10 @@ private:
             QJsonObject out = view_->panesInfo();
             out.insert(QStringLiteral("op"), QStringLiteral("split"));
             reply(s, out);
+        } else if (op == QLatin1String("scroll")) {
+            if (view_) view_->scrollPane(req.value(QStringLiteral("pane")).toInt(0),
+                                         req.value(QStringLiteral("off")).toInt(0));
+            reply(s, {{QStringLiteral("op"), QStringLiteral("ack")}});
         } else if (op == QLatin1String("ungroup")) {
             if (!view_) { reply(s, {{QStringLiteral("op"), QStringLiteral("error")},
                                     {QStringLiteral("message"), QStringLiteral("no view")}}); return; }

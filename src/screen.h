@@ -117,6 +117,12 @@ public:
     Screen screen;
     QString title;
 
+    // 回滚缓冲：libvterm 每次把一行顶出屏幕就通过 sb_pushline 回调交给我们
+    QVector<QVector<Cell>> history;
+    int histSize() const { return history.size(); }
+    const QVector<Cell> &histLine(int i) const { return history.at(i); }
+    static const int kHistMax = 5000;
+
     // 直接喂原始字节：libvterm 自己处理 UTF-8 与跨块的不完整序列
     void feed(const QByteArray &bytes);
     void feed(const QString &text) { feed(text.toUtf8()); }
@@ -131,9 +137,11 @@ private:
     VTerm *vt_ = nullptr;
     VTermScreen *vts_ = nullptr;
     VTermState *state_ = nullptr;
+    VTermColor defFgV_{}, defBgV_{};   // 供回滚回调判断“默认色”
 
     static int onSettermprop(VTermProp prop, VTermValue *val, void *user);
     static int onDamage(VTermRect rect, void *user);
+    static int onPushLine(int cols, const VTermScreenCell *cells, void *user);
 };
 
 inline Parser::Parser(int rows, int cols)
@@ -147,6 +155,7 @@ inline Parser::Parser(int rows, int cols)
     static const VTermScreenCallbacks kCallbacks = [] {
         VTermScreenCallbacks c{};
         c.settermprop = &Parser::onSettermprop;
+        c.sb_pushline = &Parser::onPushLine;
         return c;
     }();
     vterm_screen_set_callbacks(vts_, &kCallbacks, this);
@@ -240,6 +249,8 @@ inline void Parser::sync()
     VTermColor defFg{}, defBg{};
     if (state_)
         vterm_state_get_default_colors(state_, &defFg, &defBg);
+    defFgV_ = defFg;
+    defBgV_ = defBg;
 
     for (int r = 0; r < rows; ++r) {
         QVector<Cell> &row = screen.grid[r];
@@ -267,6 +278,32 @@ inline void Parser::sync()
         screen.cr = qBound(0, pos.row, rows - 1);
         screen.cc = qBound(0, pos.col, cols - 1);
     }
+}
+
+// 一行被顶出屏幕 → 存进回滚缓冲（颜色照旧按“默认色=未设置”处理）
+inline int Parser::onPushLine(int cols, const VTermScreenCell *cells, void *user)
+{
+    auto *self = static_cast<Parser *>(user);
+    QVector<Cell> line(cols);
+    for (int c = 0; c < cols; ++c) {
+        const VTermScreenCell &vc = cells[c];
+        if (vc.width == 0)
+            continue;
+        Cell cell;
+        cell.ch = char32_t(vc.chars[0] ? vc.chars[0] : ' ');
+        cell.bold = vc.attrs.bold;
+        quint32 fg = Parser_sameColor(vc.fg, self->defFgV_) ? 0 : Parser_colorOf(vc.fg);
+        quint32 bg = Parser_sameColor(vc.bg, self->defBgV_) ? 0 : Parser_colorOf(vc.bg);
+        if (vc.attrs.reverse)
+            std::swap(fg, bg);
+        cell.fg = fg;
+        cell.bg = bg;
+        line[c] = cell;
+    }
+    self->history.append(line);
+    if (self->history.size() > kHistMax)
+        self->history.remove(0, self->history.size() - kHistMax);
+    return 1;
 }
 
 inline void Screen::resize(int r, int c)
