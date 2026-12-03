@@ -2003,6 +2003,9 @@ public:
         QString headerTitle;
         int scroll = 0;        // 向上滚动了多少行（0 = 贴底）
         int histSeen = 0;      // 上次看到的回滚行数（用来在新输出时保持视图）
+        // 每个窗格自己的选区（绝对行号），切标签/切窗格不会串到别的窗格
+        QPoint selA{0, 0}, selB{0, 0};
+        bool hasSel = false;
     };
     struct PaneNode {
         bool leaf = true;
@@ -2488,7 +2491,9 @@ public:
         if (!parent) tab.root = node;
         else if (parent->a == leaf) parent->a = node;
         else parent->b = node;
+        savePaneSelection();
         tab.activePane = np->id;
+        loadPaneSelection();
         relayout();
         pushScene(true);
     }
@@ -2554,8 +2559,10 @@ public:
         TabInfo nt;
         nt.root = newLeaf(id);
         nt.activePane = id;
+        savePaneSelection();
         tabs_.insert(activeTab_ + 1, nt);
         activeTab_ = activeTab_ + 1;
+        loadPaneSelection();
         syncActiveTabState();
         relayout();
         pushScene(true);
@@ -2611,8 +2618,10 @@ public:
         TabInfo t;
         t.root = newLeaf(p->id);
         t.activePane = p->id;
+        savePaneSelection();
         tabs_.append(t);
         activeTab_ = tabs_.size() - 1;
+        loadPaneSelection();
         syncActiveTabState();
         relayout();
         pushScene(true);
@@ -2627,6 +2636,7 @@ public:
             if (findLeaf(tabs_[i].root, id)) { tabIdx = i; break; }
         }
         if (tabIdx < 0) return;
+        savePaneSelection();               // 关之前先把当前选区存回窗格
         TabInfo &tab = tabs_[tabIdx];
         PaneNode *leaf = findLeaf(tab.root, id);
         Pane *p = panes_.take(id);
@@ -2653,6 +2663,7 @@ public:
             if (!ids.isEmpty() && !ids.contains(tab.activePane)) tab.activePane = ids.first();
         }
         if (tabs_.isEmpty()) return;   // 不应该发生（上面限制了 pane 数 > 1）
+        loadPaneSelection();          // 换成新活动窗格的选区
         relayout();
         pushScene(true);
     }
@@ -2780,7 +2791,9 @@ public:
     void switchTab(int delta)
     {
         if (tabs_.size() < 2) return;
+        savePaneSelection();
         activeTab_ = (activeTab_ + delta + tabs_.size()) % tabs_.size();
+        loadPaneSelection();
         syncActiveTabState();
         relayout();
         pushScene(true);
@@ -2794,7 +2807,9 @@ public:
         if (ids.size() < 2) return;
         int idx = ids.indexOf(tabs_[activeTab_].activePane);
         idx = (idx + delta + ids.size()) % ids.size();
+        savePaneSelection();
         tabs_[activeTab_].activePane = ids[idx];
+        loadPaneSelection();
         relayout();
         pushScene(true);
     }
@@ -2805,16 +2820,42 @@ public:
                               && tabs_[activeTab_].root && !tabs_[activeTab_].root->leaf;
         if (!splitTab) { hint(QStringLiteral("先分屏才能最大化窗格")); return; }
         maximizedPane_ = (maximizedPane_ == id) ? -1 : id;
-        if (maximizedPane_ >= 0) tabs_[activeTab_].activePane = id;
+        if (maximizedPane_ >= 0) {
+            savePaneSelection();
+            tabs_[activeTab_].activePane = id;
+            loadPaneSelection();
+        }
         relayout();
         pushScene(true);
+    }
+
+    // 选区在每个窗格里各存一份；切换标签/窗格时把成员变量换成该窗格的。
+    void savePaneSelection()
+    {
+        if (Pane *p = panes_.value(activePaneId())) {
+            p->selA = selStart_;
+            p->selB = selEnd_;
+            p->hasSel = hasSel_;
+        }
+    }
+
+    void loadPaneSelection()
+    {
+        Pane *p = panes_.value(activePaneId());
+        selStart_ = p ? p->selA : QPoint(0, 0);
+        selEnd_ = p ? p->selB : QPoint(0, 0);
+        hasSel_ = p ? p->hasSel : false;
     }
 
     void activatePane(int id)
     {
         if (activeTab_ < 0 || activeTab_ >= tabs_.size()) return;
         if (!findLeaf(tabs_[activeTab_].root, id)) return;
-        tabs_[activeTab_].activePane = id;
+        if (id != tabs_[activeTab_].activePane) {
+            savePaneSelection();
+            tabs_[activeTab_].activePane = id;
+            loadPaneSelection();
+        }
         relayout();
         pushScene(true);
     }
@@ -3356,11 +3397,15 @@ protected:
             const int ti = tabAt(pos);
             if (ti >= 0) {
                 if (ti < tabCloseRects_.size() && tabCloseRects_[ti].contains(pos)) {
+                    savePaneSelection();
                     activeTab_ = ti;
+                    loadPaneSelection();
                     syncActiveTabState();
                     closeActivePane();
                 } else if (ti != activeTab_) {
+                    savePaneSelection();
                     activeTab_ = ti;
+                    loadPaneSelection();
                     syncActiveTabState();
                     relayout();
                     pushScene(true);
