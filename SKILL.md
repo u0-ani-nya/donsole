@@ -6,7 +6,7 @@ whenToUse: 用户提到“控制台 / 共享终端 / 一起用 / 你在我终端
 
 # Donsole：和用户共用同一个终端
 
-> 版本 1.5：多了多标签与分屏。**每个标签 / 每个分屏窗格都是一个独立 session**，
+> 版本 1.5-fix：多了多标签与分屏。**每个标签 / 每个分屏窗格都是一个独立 session**，
 > 标题显示 `[状态] Donsole-<对话标题>`。下面的命令默认作用于主窗格；要指定窗格，
 > socket 请求里加 `"pane": N`（`{"op":"panes"}` 可以列出所有标签与窗格）。
 
@@ -184,6 +184,9 @@ socket 路径：`/tmp/donsole-<hash>.sock`（0600），hash 存在 `<状态目�
 | `{"op":"tab-new"}` / `{"op":"tab-close"}` / `{"op":"tab-next"}` | 新建 / 关闭 / 切到下一个标签 |
 | `{"op":"session","name":"修复 xx"}` | 给**当前标签**命名（标签上显示 `[状态] Donsole-修复 xx`） |
 | `{"op":"session","state":"working"}` | 当前标签状态：`idle` / `working` / `thinking` / `done` |
+| `{"op":"scroll","off":N}` | 把窗格往回滚 N 行看历史（0 = 回到底部，用户滚轮也是这个） |
+| `{"op":"select","r1":0,"c1":0,"r2":2,"c2":40}` | 按**当前可见行列**选中（回看历史时也能选），可带 `"pane"` |
+| `{"op":"selected"}` | 取当前选区文本（配合 `select` 用，等于替用户复制一段） |
 | 其它请求加 `"pane": N` | 作用到第 N 个窗格（`type`/`send`/`screen`/`dump`/`resize`/`ping`） |
 
 > 用法建议：用户开了多个标签讨论多件事时，**先 `{"op":"panes"}` 看一眼**，再用 `"pane": N`
