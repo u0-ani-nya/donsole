@@ -54,6 +54,11 @@ static QByteArray ansiFromU16(const QString &s)
                         out.data(), n, nullptr, nullptr);
     return out;
 }
+
+#else
+// 非 Windows：没有 ANSI 代码页的概念，直接用本地编码兜底（mbcs_ 在 POSIX 下恒为 false）
+static QString u16FromAnsi(const QByteArray &b) { return QString::fromLocal8Bit(b); }
+static QByteArray ansiFromU16(const QString &s) { return s.toLocal8Bit(); }
 #endif
 
 

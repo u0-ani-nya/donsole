@@ -1,5 +1,17 @@
 # 更新日志
 
+## 1.5.1 — 2026-12-04
+
+**Linux 构建打通**（Windows 侧的 1.5/1.5-fix 改动同步到 Linux）
+
+* 补上 POSIX 下的 `u16FromAnsi` / `ansiFromU16` 兜底（Windows 专用的 ANSI 代码页转换在 POSIX 恒走 UTF-8 路径），
+  解决 Linux 编译报 `‘u16FromAnsi’ was not declared in this scope`
+* 新的单表面渲染（背景 + 立绘 + 终端全部由页面画布绘制）在 Linux/Qt6.11 上验证通过：
+  `--snapshot` 现在能抓到完整窗口（含工具栏、标签、终端文字）
+* 标签栏 / 分屏 / 工具栏 / 右键菜单在 Linux 上正常
+* 版本号统一到 1.5.1
+
+
 ## 1.5-fix — 2026-12-03
 
 小改款，只动渲染：修复「某些字体看起来像被加了空格、字间距过大」。
