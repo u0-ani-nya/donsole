@@ -1,6 +1,6 @@
 {
   "name": "dsh-donsole",
-  "version": "1.5.1",
+  "version": "1.5.2",
   "private": false,
   "type": "module",
   "description": "A shared terminal for the human and the agent: the DeepSeek Harness agent can type into, read, and drive the same pty the user is looking at, including ssh/vim sessions.",
