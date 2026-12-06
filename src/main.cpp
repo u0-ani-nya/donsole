@@ -1416,6 +1416,8 @@ public:
         connect(resetBtn, &QPushButton::clicked, this, [this] {
             scale_->setValue(280);
             offset_->setValue(-18);
+            l2dTouched_ = true;
+            resetX_ = true;          // 复位位置：X 也要归零（Y 由滑杆带回 -18%）
         });
 
         auto *adjustBtn = new QPushButton(QStringLiteral("拖动调节位置/大小…"));
@@ -1612,6 +1614,7 @@ public:
         if (l2dTouched_) {
             s.l2dScale = scale_->value() / 100.0;
             s.l2dOffsetY = offset_->value() / 100.0;
+            if (resetX_) s.l2dOffsetX = 0.0;
         } else {
             s.l2dScale = s_.l2dScale;          // 没动过就保持当前（拖动调出来的）值
             s.l2dOffsetX = s_.l2dOffsetX;
@@ -1688,6 +1691,7 @@ private:
     QLineEdit *fgHex_ = nullptr, *tintHex_ = nullptr;
     QSlider *tintStrength_ = nullptr;
     bool l2dTouched_ = false;
+    bool resetX_ = false;
     QCheckBox *l2dOn_ = nullptr, *remember_ = nullptr;
     QDoubleSpinBox *fontBox_ = nullptr;
     QLabel *preview_ = nullptr;
@@ -1708,6 +1712,7 @@ public:
     bool webMode_ = false;
     QString webStatePath_;
     QString webState_;
+    bool firstStatePoll_ = true;
     QDateTime webStateMtime_;          // state 文件的最后生效时间（只认变化）
     QString appliedL2dModel_;          // 当前已下发的模型（""=内置大肥鱼）
     QTimer webPoll_;
@@ -2920,6 +2925,11 @@ public:
         if (!f.open(QIODevice::ReadOnly)) return;
         const QString s = QString::fromUtf8(f.readAll()).trimmed();
         f.close();
+        // done 是瞬态（庆祝一下就该回 idle）：启动时读到上次残留的 done 直接忽略
+        if (firstStatePoll_) {
+            firstStatePoll_ = false;
+            if (s == QLatin1String("done")) return;
+        }
         if (!s.isEmpty() && s != webState_) setL2dState(s);
     }
 
