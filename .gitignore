@@ -1,0 +1,18 @@
+build/
+.donsole/
+*.sock
+__pycache__/
+*.pyc
+assets/wallpaper-*.jpg
+assets/mosaic.rgb
+assets/preview*.png
+node_modules/
+*.orig
+vendor-src/
+
+# --- Windows build artifacts ---
+dist/
+donsole-1.2.0-windows-x64*/
+*.zip
+build/logs/
+.tool/

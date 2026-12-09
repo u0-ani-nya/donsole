@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "donsole 共享终端",
+    "description": "人类和 agent 共用一个终端：agent 能在你正看着的 pty 里执行、读屏、读输出流，也能在 ssh/vim 里直接打字。",
+    "detail": "docs/DETAIL.md"
+  }
+}

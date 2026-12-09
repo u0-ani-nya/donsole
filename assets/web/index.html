@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>donsole l2d</title>
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%;
+               background: #0e1220; overflow: hidden; }
+  canvas { display: block; }
+  /* 背景层：壁纸 + 染色都由页面画（Qt 那边不再画，避免透明表面和父窗口抢合成） */
+  #wall, #tint { position: absolute; left: 0; top: 0; right: 0; bottom: 0;
+                 pointer-events: none; }
+  #wall { z-index: 0; background-position: center center; background-size: cover;
+          background-repeat: no-repeat; }
+  #tint { z-index: 1; }
+  #c    { position: absolute; left: 0; top: 0; z-index: 2; }
+  #term { position: absolute; left: 0; top: 0; pointer-events: none; z-index: 5; }
+</style>
+</head>
+<body>
+<div id="wall"></div>
+<div id="tint"></div>
+<canvas id="c"></canvas>
+<canvas id="term"></canvas>
+<script src="vendor/pixi.min.js"></script>
+<script src="vendor/live2dcubismcore.min.js"></script>
+<script src="vendor/cubism4.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
