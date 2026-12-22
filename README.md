@@ -18,7 +18,34 @@ donsole look       # agent 用：抓当前屏幕
 donsole doctor     # 环境检查
 ```
 
+## 下载
+
+<https://github.com/u0-ani-nya/donsole/releases>
+
+| 平台 | 包 |
+|---|---|
+| Linux | `donsole_1.5.5_amd64.deb`（Debian/Ubuntu KDE，装完 `donsole`） |
+| Linux（免安装） | `donsole-1.5.5-linux.tar.gz`（解压后 `./donsole-1.5.5/build/donsole-t`） |
+| Windows x64 | `donsole-*-windows-x64.zip`（解压运行 `donsole-t.exe`，Win10 1809+） |
+| 源码 | `donsole-1.5.5-src.zip` |
+
 ## 更新日志
+
+完整日志见 [CHANGELOG.md](CHANGELOG.md)。
+
+### 1.5.5 — 全屏 TUI 在真实窗口 + HiDPI 下正常
+
+- **启用 libvterm 备用屏**（`vterm_screen_enable_altscreen`）：之前 `?1049h` 被静默忽略，whiptail / vim / htop 的内容画进主屏、退出后不恢复，`alt` 也传不到渲染器——whiptail 于是走了普通屏的「自然字距」排版，背景块裂成竖条、边框错位。
+- **网格度量统一**：`relayout()` 与绘制用同一组 `cw_/ch_`（对应 Konsole 的 `calcGeometry()`），修 pty 列数多出约 9%、右边被裁。
+- 背景块 / 选区按设备像素对齐（1.5x 缩放不再漏细线）。
+- 宽字符（`软件包设置`、`<确定>`）背景占 2 格；libvterm 续格继承左格颜色；Qt 路径先铺背景再画字。
+
+### 1.5.4 — 全屏 TUI 背景 / 列对齐
+
+- 选区、背景色块、文字、光标回到**列网格**（修 1.5-fix 自然步进导致的全屏程序背景裂条、列错位）。
+- 背景块不再带文字阴影，单元格坐标取整避免格缝。
+- 单元格宽度改用字体平均字宽（Noto Sans 等比例字体下字距不再被撑开、中文两格过宽）。
+- 文本客户端（`donsole-d.py`）也跟踪 SGR 背景色（40-47 / 100-107 / 48;5 / 48;2）。
 
 ### 1.5 — 多标签 / 分屏 / 工具栏
 
@@ -93,9 +120,9 @@ donsole                          # 已构建时自动用它开窗口
 
 | 平台 | 状态 | 说明 |
 |---|---|---|
-| Linux | ✅ 已编译运行 | forkpty + pty.h |
+| Linux | ✅ 预构建 | `donsole_1.5.5_amd64.deb`；forkpty + pty.h |
+| Windows | ✅ 预构建（x64） | `donsole-*-windows-x64.zip`（解压运行 `donsole-t.exe`）；`#ifdef Q_OS_WIN` 走 **ConPTY**（Win10 1809+），不需要 screen/tmux |
 | macOS | 🟡 源码就绪 | `<util.h>` 的 forkpty；`brew install qt cmake` 自编译 |
-| Windows | 🟡 源码就绪（未实测） | `src/main.cpp` 里 `#ifdef Q_OS_WIN` 用 ConPTY（Win10 1809+），MSVC + Qt6 编译 |
 
 ## 它是怎么工作的
 
@@ -172,17 +199,17 @@ donsole tail -f    # 只跟日志
 
 `donsole doctor` 会列一遍当前机器缺什么。
 
-| 环境 | 共享终端 | 壁纸 | 说明 |
+| 环境 | 共享终端 | 背景 | 说明 |
 |---|---|---|---|
-| Linux + KDE Konsole | ✅ | ✅ | 完整体验（`donsole`） |
-| Linux + GNOME / XFCE / 其它终端 | ✅ `donsole shell` | ✗ | 终端没有“配色方案壁纸”这层接口；可自己在终端设置里放同一张图 |
-| macOS | ✅ | ✗ | `forkpty`（`util.h`）；缺 `flock` 自动改用 mkdir 锁；bash 建议 4.4+（`brew install bash`） |
-| Windows + WSL | ✅ | ✗ | 同 Linux |
-| Windows 原生 | ✅ 源码就绪 | ✗ | `donsole-t` 走 **ConPTY**（Win10 1809+），不需要 screen/tmux；文本模式的 `donsole shell` 仍然只在 POSIX 可用 |
-| SSH 远程 | ✅ | 取决于本地终端 | 会话在远端跑，壁纸是本地终端的设置 |
+| Linux + KDE | ✅ `donsole` / `donsole shell` | ✅ | 原生窗口自己画壁纸 + Live2D（`donsole-t`） |
+| Linux + GNOME / XFCE / 其它终端 | ✅ `donsole shell` | ✅ 马赛克（文本模式） | 文本客户端画真彩色马赛克；要高清壁纸用 `donsole-t` |
+| macOS | ✅ 源码就绪 | ✅（`donsole-t` 自己画） | `forkpty`（`util.h`）；缺 `flock` 自动改用 mkdir 锁；bash 建议 4.4+（`brew install bash`） |
+| Windows + WSL | ✅ | ✅ | 同 Linux |
+| Windows 原生 | ✅ 预构建（x64） | ✅（`donsole-t` 自己画） | `donsole-t` 走 **ConPTY**（Win10 1809+）；文本模式 `donsole shell` 仍只在 POSIX 可用 |
+| SSH 远程 | ✅ | 取决于本地终端 | 会话在远端跑，背景由本地客户端画 |
 
-壁纸那列是 ✗ 的原因：它靠 Konsole `.colorscheme` 里的 `Wallpaper=`。GNOME Terminal、
-Windows Terminal、iTerm2 各有各的背景图配置，donsole 不会去改别人的配置。
+背景不再依赖 Konsole 的配色方案：`donsole-t` 用 QPainter 自己画壁纸和 Live2D，文本客户端画真彩色马赛克，
+所以 GNOME Terminal / Windows Terminal / iTerm2 里也一样。
 
 ## 目录长什么样
 
