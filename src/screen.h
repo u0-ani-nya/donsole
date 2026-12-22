@@ -90,6 +90,7 @@ public:
     int cr = 0;
     int cc = 0;
     bool cursorVisible = true;
+    bool altscreen = false;   // 全屏程序（备用屏）用：渲染按列网格
     quint32 fg = 0;
 
     void resize(int r, int c);   // 转给 Parser（libvterm 才是真身）
@@ -152,6 +153,10 @@ inline Parser::Parser(int rows, int cols)
     vterm_set_utf8(vt_, 1);
     state_ = vterm_obtain_state(vt_);
     vts_ = vterm_obtain_screen(vt_);
+    // 必须打开备用屏：不开的话 libvterm 的 buffers[BUFIDX_ALTSCREEN] 是空的，
+    // whiptail/vim/htop 的 ?1049h 会被静默忽略（内容画进主屏、退出后不恢复，
+    // 而且 ALTSCREEN 的 settermprop 回调也不会触发）。
+    vterm_screen_enable_altscreen(vts_, 1);
     static const VTermScreenCallbacks kCallbacks = [] {
         VTermScreenCallbacks c{};
         c.settermprop = &Parser::onSettermprop;
@@ -176,6 +181,8 @@ inline int Parser::onSettermprop(VTermProp prop, VTermValue *val, void *user)
         self->title = QString::fromUtf8(val->string.str, int(val->string.len));
     } else if (prop == VTERM_PROP_CURSORVISIBLE) {
         self->screen.cursorVisible = val->boolean;
+    } else if (prop == VTERM_PROP_ALTSCREEN) {
+        self->screen.altscreen = val->boolean;
     }
     return 1;
 }
@@ -256,8 +263,17 @@ inline void Parser::sync()
         QVector<Cell> &row = screen.grid[r];
         for (int c = 0; c < cols; ++c) {
             VTermScreenCell vc;
-            if (!vterm_screen_get_cell(vts_, VTermPos{r, c}, &vc) || vc.width == 0) {
-                row[c] = Cell{};   // 续格/空白：保持空格，绘制时跳过
+            // libvterm 的宽字符续格是 chars[0] == (uint32_t)-1 且 width 仍是 1；
+            // 它的 pen 是默认色，会被当成“黑色背景”，所以必须按续格继承左格。
+            if (!vterm_screen_get_cell(vts_, VTermPos{r, c}, &vc)
+                || vc.width == 0 || vc.chars[0] == (uint32_t)-1) {
+                Cell cont;
+                if (c > 0) {
+                    cont.fg = row[c - 1].fg;
+                    cont.bg = row[c - 1].bg;
+                    cont.bold = row[c - 1].bold;
+                }
+                row[c] = cont;
                 continue;
             }
             Cell cell;
@@ -287,8 +303,14 @@ inline int Parser::onPushLine(int cols, const VTermScreenCell *cells, void *user
     QVector<Cell> line(cols);
     for (int c = 0; c < cols; ++c) {
         const VTermScreenCell &vc = cells[c];
-        if (vc.width == 0)
+        if (vc.width == 0 || vc.chars[0] == (uint32_t)-1) {
+            if (c > 0) {
+                line[c].fg = line[c - 1].fg;
+                line[c].bg = line[c - 1].bg;
+                line[c].bold = line[c - 1].bold;
+            }
             continue;
+        }
         Cell cell;
         cell.ch = char32_t(vc.chars[0] ? vc.chars[0] : ' ');
         cell.bold = vc.attrs.bold;

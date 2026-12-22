@@ -2305,10 +2305,12 @@ public:
         if (activeTab_ >= 0 && activeTab_ < tabs_.size()) computeNode(tabs_[activeTab_].root, area, splitTab);
         for (auto *p : panes_) layoutPaneHeader(p);
 
-        const int cw = qMax(1, int(cw_)), ch = qMax(1, int(ch_));
+        // 网格和绘制必须用同一组度量：之前这里 int(cw_) 截断（9.81→9），
+        // 而 payload 的 cw 是 9.81，pty 列数比画得下的列数多 9%，右边被裁掉。
+        // Konsole 的做法是 fontWidth/fontHeight 都取整数并同时用于网格与绘制。
         for (auto *p : panes_) {
             if (p->rect.isEmpty() || !p->term) continue;
-            p->term->resizeTo(qMax(2, p->rect.height() / ch), qMax(4, p->rect.width() / cw));
+            p->term->resizeTo(qMax(2, int(p->rect.height() / ch_)), qMax(4, int(p->rect.width() / cw_)));
         }
         updateTitle();      // 标签数量变化会改变窗口标题（多标签=Donsole，单标签=会话标题）
         sceneDirty_ = true;
@@ -2332,6 +2334,7 @@ public:
             QString line;
             for (int c = 0; c < s.cols; ++c) {
                 const Cell cell = row ? row->at(c) : Cell{};
+                const int col = c;                 // 宽字符的颜色记在它自己的列上，不是补位空格那一列
                 line += QString::fromUcs4(&cell.ch, 1);
                 if (cellWidth(cell.ch) == 2) {
                     // 宽字符占两格：补空格，保证页面里「字符下标 == 单元格列号」
@@ -2340,13 +2343,14 @@ public:
                 }
                 const int fg = cell.fg ? int(cell.fg) : 0;
                 const int bg = cell.bg ? int(cell.bg) : 0;
-                if (fg || bg || cell.bold) colors.append(QJsonArray{r, c, fg, bg, cell.bold ? 1 : 0});
+                if (fg || bg || cell.bold) colors.append(QJsonArray{r, col, fg, bg, cell.bold ? 1 : 0});
             }
             lines.append(line);
         }
         o = QJsonObject{
             {QStringLiteral("rows"), s.rows},
             {QStringLiteral("cols"), s.cols},
+            {QStringLiteral("alt"), s.altscreen},
             {QStringLiteral("scroll"), QJsonObject{{QStringLiteral("off"), off},
                                                     {QStringLiteral("hist"), hist}}},
             {QStringLiteral("cw"), cw_ / d},
@@ -2476,6 +2480,10 @@ public:
         const QByteArray json = QJsonDocument(o).toJson(QJsonDocument::Compact);
         if (!force && json == lastScene_) return;   // 内容没变不重画页面（防闪）
         lastScene_ = json;
+        if (const QByteArray dump = qgetenv("DONSOLE_DUMP_SCENE"); !dump.isEmpty()) {
+            QFile f(QString::fromLocal8Bit(dump));
+            if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) f.write(json);
+        }
         webL2d_->page()->runJavaScript(
             QStringLiteral("window.donsole && window.donsole.setScene(%1)")
                 .arg(QString::fromUtf8(json)));
@@ -3207,6 +3215,19 @@ protected:
     void paintForeground(QPainter &p)
     {
         QRect rect = this->rect();
+        const Screen &s = activeTerm()->parser.screen;
+
+        // 先铺完所有单元格背景，再画文字：宽字符的字形会伸进下一格，
+        // 如果边铺边画，续格的背景会把字形的右半边盖掉（中文标题/按钮被切一半）。
+        for (int r = 0; r < s.rows; ++r) {
+            const auto &row = s.grid[r];
+            for (int c = 0; c < s.cols; ++c) {
+                const Cell &cell = row[c];
+                if (!cell.bg) continue;
+                p.fillRect(QRectF(c * cw_, r * ch_, cw_, ch_), QColor(cell.bg));
+            }
+        }
+
         if (hasSel_) {
             QPoint a = selStart_, b = selEnd_;
             if (a.y() > b.y() || (a.y() == b.y() && a.x() > b.x())) std::swap(a, b);
@@ -3220,18 +3241,14 @@ protected:
                            QColor(120, 170, 255, 90));
         }
 
-        const Screen &s = activeTerm()->parser.screen;
         p.setFont(termFont);
         for (int r = 0; r < s.rows; ++r) {
             const auto &row = s.grid[r];
             for (int c = 0; c < s.cols; ++c) {
                 const Cell &cell = row[c];
+                if (cell.ch == U' ') continue;
                 qreal x = c * cw_;
                 qreal y = r * ch_;
-                if (cell.bg) {
-                    p.fillRect(QRectF(x, y, cw_, ch_), QColor(cell.bg));
-                }
-                if (cell.ch == U' ') continue;
                 QColor fg(cell.fg ? cell.fg : kDefaultFg);
                 p.setPen(fg);
                 QFont f = termFont;
@@ -4382,7 +4399,9 @@ int main(int argc, char **argv)
     if (!p.value(QStringLiteral("snapshot")).isEmpty() || p.isSet(QStringLiteral("select"))) {
         view.resize(1100, 700);
         view.show();
-        QTimer::singleShot(900, &app, [&view, &p] {
+        // 调试快照：等页面/WebGL 加载完再抓，可用 DONSOLE_SNAPSHOT_DELAY 调
+        const int snapDelay = qEnvironmentVariableIntValue("DONSOLE_SNAPSHOT_DELAY");
+        QTimer::singleShot(snapDelay > 0 ? snapDelay : 900, &app, [&view, &p] {
             if (p.isSet(QStringLiteral("select"))) {
                 const QStringList nums = p.value(QStringLiteral("select")).split(QLatin1Char(','));
                 if (nums.size() == 4)

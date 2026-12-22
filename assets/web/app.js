@@ -373,7 +373,19 @@
     const fgDefault = t.fg || style.fg || '#e2e8f4';
 
     ctx.textBaseline = 'middle';
-    // 选区（画在文字下面）——按自然步进算边界
+    // 两种排版：
+    //   - 普通屏幕（shell/prompt/普通输出）：按字体自然步进，比例字体下字距自然；
+    //   - 备用屏（whiptail/vim/htop 等全屏程序）：必须按列网格，否则对话框边框
+    //     和背景块会错位（比例字体里空格只有几像素宽，整屏背景会被切成竖条）。
+    const grid = !!t.alt;
+    const xsOf = (line) => grid ? null : lineXs(line, size, false);
+    const ax = (line, xs, c) => grid ? c * cw : xsAt(xs, line.length, c);
+    // 背景/选区按设备像素对齐：CSS 坐标取整在 1.5x 缩放屏上仍会落出半像素，
+    // 格子边缘会被抗锯齿画出一道细线。
+    const dpr = window.devicePixelRatio || 1;
+    const snap = (v) => Math.round(v * dpr) / dpr;
+
+    // 选区（画在文字下面）
     if (sel && sel.length === 4) {
       let [r1, c1, r2, c2] = sel;
       if (r1 > r2 || (r1 === r2 && c1 > c2)) { const tmp = [r1, c1]; [r1, c1] = [r2, c2]; [r2, c2] = tmp; }
@@ -382,32 +394,42 @@
         const from = (r === r1) ? c1 : 0;
         const to = (r === r2) ? c2 : (cols - 1);
         if (to < from) continue;
-        ctx.fillRect(ox + from * cw, oy + r * chh, Math.max(cw, (to - from + 1) * cw), chh);
+        const line = lines[r] || '';
+        const xs = xsOf(line);
+        const x1 = ax(line, xs, from);
+        const x2 = ax(line, xs, to + 1);
+        ctx.fillRect(ox + x1, oy + r * chh, Math.max(cw, x2 - x1), chh);
       }
     }
-    // 背景色块：必须按单元格网格画。终端语义里第 c 列就在 c*cw；
-    // 用 natural advance 的话比例字体里空格只有几个像素宽，
-    // 对话框/htop/vim 这类全屏程序的背景会被切成一条条、露出壁纸。
-    // 而且背景块不能带文字阴影——每个格子的阴影会在格子边缘压出一条暗线，
-    // 整屏看起来像棋盘。
+    // 背景色块：不带文字阴影（否则每格边缘压出暗线，整屏像棋盘）
     clearShadow();
-    // 单元格坐标取整（相邻块共享边），否则分数坐标抗锯齿会在格缝里漏出一道线，
-    // 全屏程序看起来像铺了一层网格。
     for (const item of colors) {
       const [r, c, fg, bg, bold] = item;
       if (!bg) continue;
+      const line = lines[r] || '';
+      const xs = xsOf(line);
+      const ch = line[c] || ' ';
+      const wide = isWideCp(ch.codePointAt(0));
       ctx.fillStyle = '#' + (bg & 0xffffff).toString(16).padStart(6, '0');
-      const x0 = Math.round(ox + c * cw);
-      const x1 = Math.round(ox + (c + 1) * cw);
-      const y0 = Math.round(oy + r * chh);
-      const y1 = Math.round(oy + (r + 1) * chh);
+      // 网格模式：宽字符背景占 2 格；自然模式：背景到下一列的位置。
+      let x0, x1;
+      if (grid) {
+        x0 = snap(ox + c * cw);
+        x1 = snap(ox + (c + (wide ? 2 : 1)) * cw);
+      } else {
+        x0 = snap(ox + ax(line, xs, c));
+        x1 = snap(ox + ax(line, xs, c + 1));
+      }
+      const y0 = snap(oy + r * chh);
+      const y1 = snap(oy + (r + 1) * chh);
       ctx.fillRect(x0, y0, Math.max(1, x1 - x0), Math.max(1, y1 - y0));
     }
     applyShadow();
-    // 文字：按列网格摆放（终端语义要求第 c 列就在 c*cw）
+    // 文字
     for (let r = 0; r < lines.length; r++) {
       const line = lines[r];
       if (!line) continue;
+      const xs = xsOf(line);
       let i = 0;
       while (i < line.length) {
         const ch = line[i];
@@ -415,7 +437,7 @@
         if (ch !== ' ') {
           ctx.fillStyle = fgDefault;
           ctx.font = pickFont(ch, size, false);
-          ctx.fillText(ch, ox + i * cw, oy + r * chh + chh / 2);
+          ctx.fillText(ch, ox + (grid ? i * cw : xs[i]), oy + r * chh + chh / 2);
         }
         i += wide ? 2 : 1;
       }
@@ -426,15 +448,18 @@
       if (!fg && !bold) continue;
       const line = lines[r] || '';
       const ch = line[c] || ' ';
+      const xs = xsOf(line);
       ctx.fillStyle = fg ? '#' + (fg & 0xffffff).toString(16).padStart(6, '0') : '#ffffff';
       ctx.font = pickFont(ch, size, !!bold);
-      ctx.fillText(ch, ox + c * cw, oy + r * chh + chh / 2);
+      ctx.fillText(ch, ox + ax(line, xs, c), oy + r * chh + chh / 2);
     }
     clearShadow();
     // 光标
     if (cursor && cursor[2]) {
+      const line = lines[cursor[1]] || '';
+      const xs = xsOf(line);
       ctx.fillStyle = 'rgba(200,220,255,0.45)';
-      ctx.fillRect(ox + cursor[0] * cw, oy + cursor[1] * chh, cw, chh);
+      ctx.fillRect(ox + ax(line, xs, cursor[0]), oy + cursor[1] * chh, cw, chh);
     }
     // 输入法组合文字（带下划线）
     if (pre && pre.t) {

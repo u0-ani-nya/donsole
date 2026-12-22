@@ -1,5 +1,20 @@
 # 更新日志
 
+## 1.5.5 — 2026-12-22
+
+修全屏 TUI（whiptail / dialog / debconf / vim / htop / ssh 里）在真实窗口 + HiDPI 下渲染仍错乱的问题（1.5.4 只修了一半）。
+
+* **启用 libvterm 备用屏**：之前没有调用 `vterm_screen_enable_altscreen()`，`?1049h` 被静默忽略——全屏程序的
+  内容画进主屏、退出后不恢复，渲染器也拿不到 `alt` 状态；于是 whiptail 走了普通屏的「自然字距」排版：
+  空格被算成几像素宽，背景块裂成竖条（背景没覆盖），边框和文字错位（比例不对）。现在 `alt` 正确传递：
+  备用屏按列网格，普通屏按自然字距。
+* **网格尺寸与绘制用同一组度量**：`relayout()` 之前用 `int(cw_)`(9) 算 pty 列数、渲染用 `cw_`(9.8125)，
+  pty 多出约 9% 的列，右边被裁掉；现在统一用 `cw_/ch_`（对应 Konsole 的 `calcGeometry()`：
+  `_columns = contentRect.width() / fontWidth`）。
+* 背景块 / 选区按设备像素对齐，1.5x 缩放下不再出现格子边缘的细线。
+* 宽字符（`软件包设置`、`<确定>`）背景按 2 格画、颜色记在字符自己的列上；libvterm 续格
+  （`chars[0] == (uint32_t)-1`）继承左格颜色；Qt 路径改成先铺背景再画字。
+
 ## 1.5.4 — 2026-12-22
 
 修全屏 TUI（whiptail / debconf / htop / vim / ssh 里的配置界面）在窗口里渲染错乱。
