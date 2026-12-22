@@ -379,33 +379,35 @@
       if (r1 > r2 || (r1 === r2 && c1 > c2)) { const tmp = [r1, c1]; [r1, c1] = [r2, c2]; [r2, c2] = tmp; }
       ctx.fillStyle = 'rgba(120,170,255,0.38)';
       for (let r = r1; r <= r2; r++) {
-        const line = lines[r] || '';
-        const xs = lineXs(line, size, false);
         const from = (r === r1) ? c1 : 0;
         const to = (r === r2) ? c2 : (cols - 1);
         if (to < from) continue;
-        const x1 = xsAt(xs, line.length, from);
-        const x2 = xsAt(xs, line.length, to + 1);
-        ctx.fillRect(ox + x1, oy + r * chh, Math.max(cw, x2 - x1), chh);
+        ctx.fillRect(ox + from * cw, oy + r * chh, Math.max(cw, (to - from + 1) * cw), chh);
       }
     }
-    applyShadow();
-    // 背景色块（跟随自然步进的单元格宽度）
+    // 背景色块：必须按单元格网格画。终端语义里第 c 列就在 c*cw；
+    // 用 natural advance 的话比例字体里空格只有几个像素宽，
+    // 对话框/htop/vim 这类全屏程序的背景会被切成一条条、露出壁纸。
+    // 而且背景块不能带文字阴影——每个格子的阴影会在格子边缘压出一条暗线，
+    // 整屏看起来像棋盘。
+    clearShadow();
+    // 单元格坐标取整（相邻块共享边），否则分数坐标抗锯齿会在格缝里漏出一道线，
+    // 全屏程序看起来像铺了一层网格。
     for (const item of colors) {
       const [r, c, fg, bg, bold] = item;
       if (!bg) continue;
-      const line = lines[r] || '';
-      const xs = lineXs(line, size, false);
-      const x1 = xsAt(xs, line.length, c);
-      const x2 = xsAt(xs, line.length, c + 1);
       ctx.fillStyle = '#' + (bg & 0xffffff).toString(16).padStart(6, '0');
-      ctx.fillRect(ox + x1, oy + r * chh, Math.max(1, x2 - x1), chh);
+      const x0 = Math.round(ox + c * cw);
+      const x1 = Math.round(ox + (c + 1) * cw);
+      const y0 = Math.round(oy + r * chh);
+      const y1 = Math.round(oy + (r + 1) * chh);
+      ctx.fillRect(x0, y0, Math.max(1, x1 - x0), Math.max(1, y1 - y0));
     }
-    // 文字（按字体自然步进摆放）
+    applyShadow();
+    // 文字：按列网格摆放（终端语义要求第 c 列就在 c*cw）
     for (let r = 0; r < lines.length; r++) {
       const line = lines[r];
       if (!line) continue;
-      const xs = lineXs(line, size, false);
       let i = 0;
       while (i < line.length) {
         const ch = line[i];
@@ -413,7 +415,7 @@
         if (ch !== ' ') {
           ctx.fillStyle = fgDefault;
           ctx.font = pickFont(ch, size, false);
-          ctx.fillText(ch, ox + xs[i], oy + r * chh + chh / 2);
+          ctx.fillText(ch, ox + i * cw, oy + r * chh + chh / 2);
         }
         i += wide ? 2 : 1;
       }
@@ -424,25 +426,20 @@
       if (!fg && !bold) continue;
       const line = lines[r] || '';
       const ch = line[c] || ' ';
-      const xs = lineXs(line, size, false);
       ctx.fillStyle = fg ? '#' + (fg & 0xffffff).toString(16).padStart(6, '0') : '#ffffff';
       ctx.font = pickFont(ch, size, !!bold);
-      ctx.fillText(ch, ox + xsAt(xs, line.length, c), oy + r * chh + chh / 2);
+      ctx.fillText(ch, ox + c * cw, oy + r * chh + chh / 2);
     }
     clearShadow();
     // 光标
     if (cursor && cursor[2]) {
-      const line = lines[cursor[1]] || '';
-      const xs = lineXs(line, size, false);
       ctx.fillStyle = 'rgba(200,220,255,0.45)';
-      ctx.fillRect(ox + xsAt(xs, line.length, cursor[0]), oy + cursor[1] * chh, cw, chh);
+      ctx.fillRect(ox + cursor[0] * cw, oy + cursor[1] * chh, cw, chh);
     }
     // 输入法组合文字（带下划线）
     if (pre && pre.t) {
       applyShadow();
-      const line = lines[pre.r] || '';
-      const xs = lineXs(line, size, false);
-      const px = ox + xsAt(xs, line.length, pre.c || 0), py = oy + (pre.r || 0) * chh;
+      const px = ox + (pre.c || 0) * cw, py = oy + (pre.r || 0) * chh;
       ctx.fillStyle = 'rgba(255,255,255,0.92)';
       ctx.font = pickFont(pre.t, size, false);
       ctx.fillText(pre.t, px, py + chh / 2);

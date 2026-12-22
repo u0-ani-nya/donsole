@@ -1750,7 +1750,7 @@ public:
         termFont.setPointSizeF(11.5);
         termFont.setStyleHint(QFont::Monospace);
         QFontMetricsF fm(termFont);
-        cw_ = qMax(6.0, fm.horizontalAdvance(QLatin1Char('M')));
+        cw_ = qMax(6.0, qMax(fm.averageCharWidth(), fm.horizontalAdvance(QLatin1Char('0'))));
         ch_ = qMax(10.0, fm.height());
         connect(term, &Terminal::updated, this, [this] {
             if (!pendingKeys_.isEmpty() && term->outSeq() > 0) {
@@ -3009,7 +3009,7 @@ public:
     {
         termFont.setPointSizeF(pt);
         QFontMetricsF fm(termFont);
-        cw_ = qMax(6.0, fm.horizontalAdvance(QLatin1Char('M')));
+        cw_ = qMax(6.0, qMax(fm.averageCharWidth(), fm.horizontalAdvance(QLatin1Char('0'))));
         ch_ = qMax(10.0, fm.height());
         resizeToCells();
         update();

@@ -49,13 +49,14 @@ class Screen:
         self.r = self.c = 0
         self.wrap = False
         self.fg = None
+        self.bg = None
         self.bold = False
         self.visible = True
         self.dirty = set(range(rows))
         self.title = ""
 
     def _blank_row(self):
-        return [[" ", None, False] for _ in range(self.cols)]
+        return [[" ", None, None, False] for _ in range(self.cols)]
 
     # -- 基础操作 -----------------------------------------------------
     def mark(self, r):
@@ -80,10 +81,10 @@ class Screen:
                 self.scroll_up()
                 self.r = self.rows - 1
         row = self.grid[self.r]
-        row[self.c] = [ch, self.fg, self.bold]
+        row[self.c] = [ch, self.fg, self.bg, self.bold]
         self.mark(self.r)
         if w == 2 and self.c + 1 < self.cols:
-            row[self.c + 1] = ["", self.fg, self.bold]
+            row[self.c + 1] = ["", self.fg, self.bg, self.bold]
         self.c += w
         if self.c >= self.cols:
             self.c = self.cols - 1
@@ -93,13 +94,13 @@ class Screen:
         row = self.grid[self.r]
         if mode == 0:
             for i in range(self.c, self.cols):
-                row[i] = [" ", None, False]
+                row[i] = [" ", None, None, False]
         elif mode == 1:
             for i in range(0, min(self.c + 1, self.cols)):
-                row[i] = [" ", None, False]
+                row[i] = [" ", None, None, False]
         else:
             for i in range(self.cols):
-                row[i] = [" ", None, False]
+                row[i] = [" ", None, None, False]
         self.mark(self.r)
 
     def erase_display(self, mode):
@@ -124,10 +125,10 @@ class Screen:
         for r in range(rows):
             if r < self.rows:
                 old = self.grid[r][:cols]
-                old += [[" ", None, False] for _ in range(cols - len(old))]
+                old += [[" ", None, None, False] for _ in range(cols - len(old))]
                 new.append(old)
             else:
-                new.append([[" ", None, False] for _ in range(cols)])
+                new.append([[" ", None, None, False] for _ in range(cols)])
         self.grid = new
         self.rows, self.cols = rows, cols
         self.r = min(self.r, rows - 1)
@@ -260,7 +261,7 @@ class Screen:
         while i < len(p):
             v = p[i]
             if v == 0:
-                self.fg, self.bold = None, False
+                self.fg, self.bg, self.bold = None, None, False
             elif v == 1:
                 self.bold = True
             elif v == 2:
@@ -271,6 +272,14 @@ class Screen:
                 self.fg = _BASIC[v - 30]
             elif v == 39:
                 self.fg = None
+            elif 40 <= v <= 47:
+                self.bg = _BASIC[v - 40]
+            elif v == 49:
+                self.bg = None
+            elif 90 <= v <= 97:
+                self.fg = _BASIC[v - 90 + 8]
+            elif 100 <= v <= 107:
+                self.bg = _BASIC[v - 100 + 8]
             elif v == 38 and i + 1 < len(p):
                 if p[i + 1] == 2 and i + 4 < len(p):
                     self.fg = (p[i + 2], p[i + 3], p[i + 4])
@@ -280,8 +289,10 @@ class Screen:
                     i += 2
             elif v == 48 and i + 1 < len(p):
                 if p[i + 1] == 2 and i + 4 < len(p):
+                    self.bg = (p[i + 2], p[i + 3], p[i + 4])
                     i += 4
                 elif p[i + 1] == 5 and i + 2 < len(p):
+                    self.bg = _256(p[i + 2])
                     i += 2
             i += 1
 
@@ -803,8 +814,12 @@ class Client:
         out = ["\x1b[%d;1H" % (r + 1)]
         last_fg = last_bg = None
         for c, cell in enumerate(cells):
-            ch, fg, bold = (cell + [None, False])[:3] if isinstance(cell, list) else (cell, None, False)
-            bg = self._bg(r, c)
+            if isinstance(cell, list):
+                ch, fg, bg, bold = (cell + [None, None, False])[:4]
+            else:
+                ch, fg, bg, bold = cell, None, None, False
+            if bg is None:
+                bg = self._bg(r, c)
             if fg != last_fg or bold:
                 if fg:
                     out.append("\x1b[%s38;2;%d;%d;%dm" % ("1;" if bold else "", fg[0], fg[1], fg[2]))
